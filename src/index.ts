@@ -20,6 +20,7 @@ import { handleExport } from "./handlers/export";
 import { handleLogtimeHistory } from "./handlers/logtime-history";
 import { handleEvaluations } from "./handlers/evaluations";
 import { handleCoalitions } from "./handlers/coalitions";
+import { handleEventAttendees } from "./handlers/event-attendees";
 import { ftConfigured } from "./ft-api";
 import { publicRecord } from "./public-visuals";
 import { kvRecord } from "./sessions";
@@ -73,6 +74,7 @@ const USER_ROUTES = new Set([
   "/api/v1/private/logtime/history",
   "/api/v1/private/evaluations",
   "/api/v1/private/coalitions",
+  "/api/v1/private/events/attendees",
 ]);
 
 async function route(request: Request, env: Env): Promise<Response> {
@@ -148,7 +150,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (url.pathname === "/api/v1/public/features") {
     if (request.method !== "GET") return methodNotAllowedRes();
     const ft = ftConfigured(env);
-    return jsonRes({ features: { logtimeHistory: ft, evaluations: ft, correctionPoints: ft, coalitions: ft } }, 200, {
+    return jsonRes({ features: { logtimeHistory: ft, evaluations: ft, correctionPoints: ft, coalitions: ft, eventAttendees: ft } }, 200, {
       "Cache-Control": "public, max-age=300",
     });
   }
@@ -157,7 +159,8 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (
     (url.pathname === "/api/v1/private/logtime/history" ||
       url.pathname === "/api/v1/private/evaluations" ||
-      url.pathname === "/api/v1/private/coalitions") &&
+      url.pathname === "/api/v1/private/coalitions" ||
+      url.pathname === "/api/v1/private/events/attendees") &&
     !ftConfigured(env)
   ) {
     return notFoundRes();
@@ -235,6 +238,10 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   if (url.pathname === "/api/v1/private/coalitions") {
     return handleCoalitions(request, env, loginParam, record);
+  }
+
+  if (url.pathname === "/api/v1/private/events/attendees") {
+    return handleEventAttendees(request, env, loginParam, record);
   }
 
   // USER_ROUTES leaves only /api/v1/private/calendar/update here

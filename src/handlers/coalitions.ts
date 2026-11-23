@@ -100,14 +100,14 @@ export function parseBlocs(data: unknown): RawBloc[] {
   return out;
 }
 
-async function readMembership(env: Env, user: string): Promise<Membership | Response> {
+async function readMembership(env: Env, user: string, who: string): Promise<Membership | Response> {
   const base = `/v2/users/${encodeURIComponent(user)}`;
-  const campus = await ftGet(env, `${base}/campus_users`);
+  const campus = await ftGet(env, who, `${base}/campus_users`);
   if (!campus.ok) return failure(campus);
   const links = objects(campus.data);
   const primary = links.find((c) => c.is_primary === true) ?? links[0];
   const campusId = Number(primary?.campus_id);
-  const coalitions = await ftGet(env, `${base}/coalitions`);
+  const coalitions = await ftGet(env, who, `${base}/coalitions`);
   if (!coalitions.ok) return failure(coalitions);
   return {
     campusId: Number.isInteger(campusId) && campusId > 0 ? campusId : 0,
@@ -126,6 +126,8 @@ export async function handleCoalitions(
   if (request.method !== "GET") return methodNotAllowedRes();
   const session = await authenticate(request, env, loginParam, recordLoader(source));
   if (!session) return unauthorizedRes();
+  /** Whose hourly share of the 42 quota this request spends (src/ft-budget.ts). */
+  const who = loginParam;
 
   const user = (new URL(request.url).searchParams.get("user") ?? "").trim().toLowerCase();
   if (!/^[a-z0-9][a-z0-9_.-]{1,63}$/.test(user)) {
@@ -146,7 +148,7 @@ export async function handleCoalitions(
   }
 
   if (!membershipFresh) {
-    const value = await readMembership(env, user);
+    const value = await readMembership(env, user, who);
     if (value instanceof Response) return value;
     remember(memberships, loginParam, value);
     membership = memberships.get(loginParam)!;
@@ -156,7 +158,7 @@ export async function handleCoalitions(
 
   let blocs = blocsByCampus.get(campusId);
   if (!blocs || Date.now() - blocs.at >= BLOCS_CACHE_MS) {
-    const res = await ftGet(env, `/v2/blocs?filter[campus_id]=${campusId}&page[size]=100`);
+    const res = await ftGet(env, who, `/v2/blocs?filter[campus_id]=${campusId}&page[size]=100`);
     if (!res.ok) return failure(res);
     remember(blocsByCampus, campusId, parseBlocs(res.data));
     blocs = blocsByCampus.get(campusId)!;

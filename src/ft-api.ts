@@ -1,5 +1,6 @@
 import { Env } from "./types";
 import { FETCH_DEADLINES } from "./utils";
+import { spendFtCall } from "./ft-budget";
 
 /**
  * Client of the official 42 API (api.intra.42.fr/v2) with the deployment's own
@@ -10,6 +11,11 @@ import { FETCH_DEADLINES } from "./utils";
  * - requests are spaced per isolate, under 2 a second;
  * - a 429, or an hourly counter at 0, stops every call of this isolate until
  *   the quota comes back, instead of retrying into it;
+ * - every call is first counted in D1 against an hourly cap per login and
+ *   for the whole worker (src/ft-budget.ts), the only protection that holds
+ *   across isolates;
+ * - a refused token (a wrong or expired secret) stops token requests for a
+ *   while, instead of one per user request until the owner sets the new one;
  * - callers cache what they get (see handlers/logtime-history.ts).
  *
  * The token lives in isolate memory only: a KV copy would spend a write of the
@@ -26,6 +32,8 @@ const GAP_MS = 550;
 const TOKEN_MARGIN_S = 60;
 /** Without a Retry-After, how long a 429 or an empty hourly counter pauses calls. */
 const DEFAULT_PAUSE_MS = 10 * 60_000;
+/** After 42 refuses the application's credentials, no new token request for this long. */
+const TOKEN_REFUSED_PAUSE_MS = 15 * 60_000;
 /** Warn in the logs this long before the application secret expires. */
 const SECRET_WARNING_S = 7 * 86_400;
 
@@ -38,6 +46,7 @@ let token: Token | null = null;
 let tokenPending: Promise<Token | null> | null = null;
 let nextRequestAt = 0;
 let pausedUntil = 0;
+let tokenRefusedUntil = 0;
 let secretWarned = false;
 
 /** For the tests: forget the token, the pacing and any pause. */
@@ -46,6 +55,7 @@ export function resetFtApi(): void {
   tokenPending = null;
   nextRequestAt = 0;
   pausedUntil = 0;
+  tokenRefusedUntil = 0;
   secretWarned = false;
 }
 
@@ -90,7 +100,10 @@ async function fetchToken(env: Env): Promise<Token | null> {
   }
   if (!res.ok) {
     // 401 is a wrong or rotated secret: `npx wrangler secret put FT_CLIENT_SECRET`.
-    console.error(`[ft-api] token refused by 42: HTTP ${res.status}`);
+    tokenRefusedUntil = Date.now() + TOKEN_REFUSED_PAUSE_MS;
+    console.error(
+      `[ft-api] token refused by 42: HTTP ${res.status}; no new try before ${new Date(tokenRefusedUntil).toISOString()}`,
+    );
     return null;
   }
   const body = (await res.json()) as {
@@ -121,12 +134,16 @@ async function appToken(env: Env): Promise<Token | null> {
 }
 
 /**
- * GET `path` (starting with /v2/) with the application token. Never throws:
- * a network error, a timeout or an answer that is not JSON is "upstream".
+ * GET `path` (starting with /v2/) with the application token, on the hourly
+ * share of `who` (the login hash of the student the request is for). Never
+ * throws: a network error, a timeout or an answer that is not JSON is
+ * "upstream".
  */
-export async function ftGet(env: Env, path: string): Promise<FtResult> {
+export async function ftGet(env: Env, who: string, path: string): Promise<FtResult> {
   if (!ftConfigured(env)) return { ok: false, reason: "unconfigured" };
   if (Date.now() < pausedUntil) return { ok: false, reason: "quota" };
+  if (Date.now() < tokenRefusedUntil) return { ok: false, reason: "upstream" };
+  if (!(await spendFtCall(env, who))) return { ok: false, reason: "quota" };
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       const current = await appToken(env);

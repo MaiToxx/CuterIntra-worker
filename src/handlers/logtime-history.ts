@@ -59,6 +59,8 @@ export async function handleLogtimeHistory(
   if (request.method !== "GET") return methodNotAllowedRes();
   const session = await authenticate(request, env, loginParam, recordLoader(source));
   if (!session) return unauthorizedRes();
+  /** Whose hourly share of the 42 quota this request spends (src/ft-budget.ts). */
+  const who = loginParam;
 
   const user = (new URL(request.url).searchParams.get("user") ?? "").trim().toLowerCase();
   if (!/^[a-z0-9][a-z0-9_.-]{1,63}$/.test(user)) {
@@ -72,7 +74,7 @@ export async function handleLogtimeHistory(
   if (hit && Date.now() - hit.at < CACHE_MS) return jsonRes({ days: hit.days });
 
   if (await rateLimited(env, "write", loginParam)) return tooManyRes();
-  const res = await ftGet(env, `/v2/users/${encodeURIComponent(user)}/locations_stats`);
+  const res = await ftGet(env, who, `/v2/users/${encodeURIComponent(user)}/locations_stats`);
   if (!res.ok) {
     if (res.reason === "quota") {
       return errorRes("rate_limited", "The 42 API quota is spent, try again later", 429, {

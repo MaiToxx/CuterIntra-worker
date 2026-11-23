@@ -136,11 +136,11 @@ function failure(res: Extract<FtResult, { ok: false }>): Response {
   return errorRes("server_error", "The 42 API did not answer", 502);
 }
 
-async function readStats(env: Env, user: string): Promise<StatsPart | Response> {
+async function readStats(env: Env, user: string, who: string): Promise<StatsPart | Response> {
   const base = `/v2/users/${encodeURIComponent(user)}/scale_teams`;
   const given: ScaleTeam[] = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
-    const res = await ftGet(env, `${base}/as_corrector?page[size]=${PAGE_SIZE}&page[number]=${page}`);
+    const res = await ftGet(env, who, `${base}/as_corrector?page[size]=${PAGE_SIZE}&page[number]=${page}`);
     if (!res.ok) return failure(res);
     const batch = asList(res.data);
     given.push(...batch);
@@ -149,7 +149,7 @@ async function readStats(env: Env, user: string): Promise<StatsPart | Response> 
     if (page === MAX_PAGES) return errorRes("server_error", "Too many evaluations to count", 502);
   }
   const received = await ftGet(
-    env,
+    env, who,
     `${base}/as_corrected?filter[flag_id]=${OUTSTANDING_FLAG_ID}&page[size]=${PAGE_SIZE}`,
   );
   if (!received.ok) return failure(received);
@@ -166,11 +166,11 @@ async function readStats(env: Env, user: string): Promise<StatsPart | Response> 
  * Your balance after each change, oldest first. Newest pages first, so a long
  * history keeps its recent end: the graph needs that part most.
  */
-async function readPoints(env: Env, user: string): Promise<PointsEntry[] | Response> {
+async function readPoints(env: Env, user: string, who: string): Promise<PointsEntry[] | Response> {
   const out: PointsEntry[] = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
     const res = await ftGet(
-      env,
+      env, who,
       `/v2/users/${encodeURIComponent(user)}/correction_point_historics?sort=-created_at&page[size]=${PAGE_SIZE}&page[number]=${page}`,
     );
     if (!res.ok) return failure(res);
@@ -186,10 +186,10 @@ async function readPoints(env: Env, user: string): Promise<PointsEntry[] | Respo
   return out.reverse();
 }
 
-async function projectName(env: Env, id: number): Promise<string | null> {
+async function projectName(env: Env, id: number, who: string): Promise<string | null> {
   const known = projectNames.get(id);
   if (known !== undefined) return known;
-  const res = await ftGet(env, `/v2/projects/${id}`);
+  const res = await ftGet(env, who, `/v2/projects/${id}`);
   if (!res.ok) return null;
   const name = (res.data as { name?: unknown } | null)?.name;
   if (typeof name !== "string" || !name) return null;
@@ -206,11 +206,11 @@ function correctorLogin(corrector: unknown): string | null {
   return null;
 }
 
-async function readUpcoming(env: Env, user: string): Promise<UpcomingEvaluation[] | Response> {
+async function readUpcoming(env: Env, user: string, who: string): Promise<UpcomingEvaluation[] | Response> {
   const now = new Date();
   const until = new Date(now.getTime() + UPCOMING_DAYS * 86_400_000);
   const res = await ftGet(
-    env,
+    env, who,
     `/v2/users/${encodeURIComponent(user)}/scale_teams?range[begin_at]=${now.toISOString()},${until.toISOString()}&page[size]=${PAGE_SIZE}`,
   );
   if (!res.ok) return failure(res);
@@ -229,7 +229,7 @@ async function readUpcoming(env: Env, user: string): Promise<UpcomingEvaluation[
       // Before 42 reveals the corrector, `corrector` is not an object with
       // your login: you are the one being evaluated.
       role: correctorLogin(t.corrector) === user ? "corrector" : "corrected",
-      project: projectId > 0 ? await projectName(env, projectId) : null,
+      project: projectId > 0 ? await projectName(env, projectId, who) : null,
     });
   }
   out.sort((a, b) => a.beginAt.localeCompare(b.beginAt));
@@ -245,6 +245,8 @@ export async function handleEvaluations(
   if (request.method !== "GET") return methodNotAllowedRes();
   const session = await authenticate(request, env, loginParam, recordLoader(source));
   if (!session) return unauthorizedRes();
+  /** Whose hourly share of the 42 quota this request spends (src/ft-budget.ts). */
+  const who = loginParam;
 
   const params = new URL(request.url).searchParams;
   const user = (params.get("user") ?? "").trim().toLowerCase();
@@ -263,7 +265,7 @@ export async function handleEvaluations(
     const hit = statsCache.get(loginParam);
     if (hit && Date.now() - hit.at < STATS_CACHE_MS) return jsonRes(hit.value);
     if (await rateLimited(env, "write", loginParam)) return tooManyRes();
-    const value = await readStats(env, user);
+    const value = await readStats(env, user, who);
     if (value instanceof Response) return value;
     remember(statsCache, loginParam, value);
     return jsonRes(value);
@@ -273,7 +275,7 @@ export async function handleEvaluations(
     const hit = pointsCache.get(loginParam);
     if (hit && Date.now() - hit.at < STATS_CACHE_MS) return jsonRes({ points: hit.value });
     if (await rateLimited(env, "write", loginParam)) return tooManyRes();
-    const value = await readPoints(env, user);
+    const value = await readPoints(env, user, who);
     if (value instanceof Response) return value;
     remember(pointsCache, loginParam, value);
     return jsonRes({ points: value });
@@ -282,7 +284,7 @@ export async function handleEvaluations(
   const hit = upcomingCache.get(loginParam);
   if (hit && Date.now() - hit.at < UPCOMING_CACHE_MS) return jsonRes({ upcoming: hit.value });
   if (await rateLimited(env, "write", loginParam)) return tooManyRes();
-  const value = await readUpcoming(env, user);
+  const value = await readUpcoming(env, user, who);
   if (value instanceof Response) return value;
   remember(upcomingCache, loginParam, value);
   return jsonRes({ upcoming: value });

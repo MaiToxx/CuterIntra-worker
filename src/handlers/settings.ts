@@ -547,7 +547,8 @@ export async function handlePrivateSettings(
       // stats; "Wipe all data" must take the student out of them too. The
       // public copy of the settings goes with them, before the record, so
       // visitors never see a wiped look. The day's kv_write_budget rows
-      // stay (two days at most): wiping must not reset the daily cap.
+      // stay (two days at most), and the hour's ft_call_budget rows (a day):
+      // wiping must not reset a cap.
       await env.better_intra_d1.batch([
         env.better_intra_d1.prepare("DELETE FROM users WHERE hash = ?").bind(loginParam),
         deletePublicRowStatement(env, loginParam),

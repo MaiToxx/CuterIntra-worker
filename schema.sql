@@ -81,6 +81,16 @@ CREATE TABLE IF NOT EXISTS kv_write_budget (
   PRIMARY KEY (day, login_hash)
 ) WITHOUT ROWID;
 
+-- Hourly budget of calls to the 42 API (src/ft-budget.ts, migrations/0005):
+-- calls per UTC hour (hours since the epoch) per login hash, for the whole
+-- worker ('*'), and guest lists asked per login ('<hash>:ev'). Kept a day.
+CREATE TABLE IF NOT EXISTS ft_call_budget (
+  hour INTEGER NOT NULL,
+  login_hash TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  PRIMARY KEY (hour, login_hash)
+) WITHOUT ROWID;
+
 -- The public subset of each login's settings (src/public-visuals.ts,
 -- migrations/0004), read by /api/v1/public/visuals before the KV record.
 -- updated_at in milliseconds.

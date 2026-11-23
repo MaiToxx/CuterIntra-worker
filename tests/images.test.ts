@@ -152,6 +152,38 @@ describe("image upload", () => {
     );
     expect((await get(`https://w.test/img/${LOGIN}/avatar`)).status).toBe(404);
   });
+
+  it("Wipe all data fails when KV refuses an image delete, and a second run finishes it", async () => {
+    // It answered "All cloud data deleted" with the image still public.
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const avatar = await uploadedUrl(PNG);
+    const banner = await uploadedUrl(JPEG, "banner");
+    const wipe = () =>
+      worker.fetch(
+        new Request(`https://w.test/api/v1/private/settings?login=${LOGIN}&all=true`, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${SESSION}` },
+        }),
+        env,
+      );
+    kv.deleteError = new Error("KV DELETE failed: 500 Internal Server Error");
+    kv.deleteFailsFor = (key) => key === `img:${LOGIN}:avatar`;
+    const failed = await wipe();
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toEqual({ error: "server_error", message: "Internal error" });
+    // the other slots were still tried; the record and the session stay
+    expect((await get(avatar)).status).toBe(200);
+    expect((await get(banner)).status).toBe(404);
+    expect(kv.data.has(LOGIN)).toBe(true);
+
+    kv.deleteError = null;
+    const done = await wipe();
+    expect(done.status).toBe(200);
+    expect(await done.text()).toBe("All cloud data deleted");
+    expect((await get(avatar)).status).toBe(404);
+    expect(kv.data.has(LOGIN)).toBe(false);
+  });
 });
 
 describe("image versions: a URL only ever caches the bytes it names", () => {

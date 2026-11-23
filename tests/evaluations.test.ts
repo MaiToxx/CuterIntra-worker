@@ -46,6 +46,25 @@ const OK = { id: 1, positive: true };
 const OUTSTANDING = { id: 9, positive: true };
 const EMPTY = { id: 2, positive: false };
 
+const realSetTimeout = setTimeout;
+/**
+ * Under fake timers: runs the waits between two 42 calls (src/ft-api.ts)
+ * until `pending` settles. The handler also awaits real work (the token
+ * hash), hence the real pause between two steps.
+ */
+async function pastThePacing<T>(pending: Promise<T>): Promise<T> {
+  let settled = false;
+  const done = () => {
+    settled = true;
+  };
+  pending.then(done, done);
+  while (!settled) {
+    await vi.advanceTimersByTimeAsync(600);
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+  }
+  return pending;
+}
+
 let fetchMock: ReturnType<typeof vi.fn>;
 beforeEach(() => {
   resetFtApi();
@@ -114,6 +133,36 @@ describe("GET /api/v1/private/evaluations", () => {
     // An hour in memory: no new call.
     await evaluations(env, "stats");
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps the refusal of 1,000 evaluations or more for an hour: same 502, no new call", async () => {
+    // Ten full pages cost ten calls of the shared quota, and used to on
+    // every view of that student's profile.
+    const fullPage = Array.from({ length: 100 }, () => team("2026-09-02T10:00:00.000Z", 100, OK));
+    fetchMock.mockImplementation(async (url: string) =>
+      String(url).endsWith("/oauth/token") ? tokenRes() : json(fullPage),
+    );
+    const { env } = signedIn();
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    try {
+      const res = await pastThePacing(evaluations(env, "stats"));
+      expect(res.status).toBe(502);
+      const body = await res.json();
+      expect(body).toEqual({ error: "server_error", message: "Too many evaluations to count" });
+      expect(fetchMock).toHaveBeenCalledTimes(11);
+
+      const again = await evaluations(env, "stats");
+      expect(again.status).toBe(502);
+      expect(await again.json()).toEqual(body);
+      expect(fetchMock).toHaveBeenCalledTimes(11);
+
+      // the hour over, 42 is asked again
+      vi.setSystemTime(Date.now() + 61 * 60_000);
+      expect((await pastThePacing(evaluations(env, "stats"))).status).toBe(502);
+      expect(fetchMock).toHaveBeenCalledTimes(21);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("answers upcoming evaluations with the role and the project name, no other login", async () => {

@@ -3,7 +3,9 @@ import { resetRateLimits } from "../src/rate-limit";
 import {
   handleSubjectsReport,
   handleSubjectsState,
+  MAX_SEEDS_PER_DAY,
   normalizeSubjectUrl,
+  REPORT_RETENTION_MS,
 } from "../src/handlers/subjects";
 import { Env, UserData } from "../src/types";
 import { FETCH_DEADLINES } from "../src/utils";
@@ -46,6 +48,14 @@ function putSubject(d1: FakeD1, slug: string, r: SubjectRecord): void {
     .run(slug, r.url, r.subjectId, r.createdAt, r.modifiedAt, r.lastChangedAt);
 }
 
+/** The reports kept (who, what), in a fixed order; with their time on demand. */
+function reportRows(d1: FakeD1, withTime = false): Record<string, unknown>[] {
+  return d1
+    .rows(
+      `SELECT slug, login_hash AS login, kind, url${withTime ? ", reported_at AS at" : ""} FROM subject_reports ORDER BY slug, login_hash, kind`,
+    );
+}
+
 const subjectCount = (d1: FakeD1) => Number(d1.rows("SELECT COUNT(*) AS n FROM subjects")[0].n);
 
 /** Statements of the registry itself, leaving out the session checks. */
@@ -77,9 +87,10 @@ function get(url: string): Request {
 // The host tracker.ts reports: the first PDF attachment of a project page.
 const URL_A = "https://cdn.intra.42.fr/pdf/pdf/900001/en.subject.pdf";
 const URL_B = "https://cdn.intra.42.fr/pdf/pdf/900002/en.subject.pdf";
+const URL_C = "https://cdn.intra.42.fr/pdf/pdf/900003/en.subject.pdf";
 
 function pdfResponse(modDate: string): Response {
-  const text = `<< /CreationDate (${modDate}) /ModDate (${modDate}) /Producer (pdfTeX-1.40.28) >>`;
+  const text = `%PDF-1.5\n<< /CreationDate (${modDate}) /ModDate (${modDate}) /Producer (pdfTeX-1.40.28) >>`;
   const bytes = new Uint8Array([...text].map((c) => c.charCodeAt(0)));
   return new Response(bytes, { status: 200 });
 }
@@ -336,25 +347,250 @@ describe("handleSubjectsReport", () => {
     expect(subjectCount(d1)).toBe(0);
   });
 
-  it("still records a change whose new PDF timed out, with null dates", async () => {
-    putSubject(d1, "minishell", {
+  describe("a new link the worker could not download", () => {
+    const SEEDED: SubjectRecord = {
       url: URL_A,
       subjectId: "900001",
       createdAt: SEED_DATE,
       modifiedAt: SEED_DATE,
       lastChangedAt: null,
+    };
+    const KNOWN_PENDING = {
+      slug: "minishell",
+      status: "known",
+      name: null,
+      createdAt: SEED_DATE,
+      modifiedAt: SEED_DATE,
+      lastChangedAt: null,
+      subjectId: "900001",
+      pending: true,
+    };
+    const reportB = async (login: string) => {
+      const res = await handleSubjectsReport(
+        post("https://x/report", { items: [{ slug: "minishell", url: URL_B }] }),
+        env,
+        login,
+        sessionData(),
+      );
+      return ((await res.json()) as { subjects: any[] }).subjects[0];
+    };
+
+    beforeEach(() => {
+      putSubject(d1, "minishell", SEEDED);
     });
-    FETCH_DEADLINES.subjectPdfMs = 20;
-    (globalThis as any).fetch = vi.fn(hangingFetch());
-    const res = await handleSubjectsReport(
-      post("https://x/report", { items: [{ slug: "minishell", url: URL_B }] }),
-      env,
-      "hash-a",
-      sessionData(),
-    );
-    const entry = ((await res.json()) as { subjects: any[] }).subjects[0];
-    expect(entry).toMatchObject({ status: "changed", modifiedAt: null, to: { subjectId: "900002", modifiedAt: null } });
-    expect(subjectRow(d1, "minishell")).toMatchObject({ url: URL_B, subjectId: "900002", createdAt: null });
+
+    // What a student can make up: any .pdf path on an allowed host.
+    for (const [what, answer] of [
+      ["does not exist (404)", async () => new Response("Not found", { status: 404 })],
+      ["is a 200 that is not a PDF (a challenge page)", async () => new Response("<html>/ModDate (D:20260901100900Z)</html>", { status: 200 })],
+      ["cannot be reached", async () => { throw new Error("network down"); }],
+    ] as const) {
+      it(`does not let one login flip a subject to a link that ${what}`, async () => {
+        (globalThis as any).fetch = vi.fn(answer);
+        expect(await reportB("hash-a")).toEqual(KNOWN_PENDING);
+        // as often as it likes
+        expect(await reportB("hash-a")).toEqual(KNOWN_PENDING);
+        expect(subjectRow(d1, "minishell")).toEqual(SEEDED);
+        const state = await handleSubjectsState(get("https://x/state?slugs=minishell"), env, "hash-c", sessionData());
+        expect(((await state.json()) as { subjects: any[] }).subjects[0]).toMatchObject({
+          subjectId: "900001",
+          modifiedAt: SEED_DATE,
+          lastChangedAt: null,
+        });
+        expect(reportRows(d1)).toEqual([{ slug: "minishell", login: "hash-a", kind: "pending", url: URL_B }]);
+      });
+    }
+
+    it("keeps a timed-out download pending too", async () => {
+      FETCH_DEADLINES.subjectPdfMs = 20;
+      (globalThis as any).fetch = vi.fn(hangingFetch());
+      expect(await reportB("hash-a")).toEqual(KNOWN_PENDING);
+      expect(subjectRow(d1, "minishell")).toEqual(SEEDED);
+    });
+
+    it("records the change, with null dates, once a second login reports the same link", async () => {
+      // 42's CDN refusing the worker must not stop the tracker
+      (globalThis as any).fetch = vi.fn(async () => new Response("Forbidden", { status: 403 }));
+      const at = Date.UTC(2026, 10, 23, 9, 0, 0);
+      vi.spyOn(Date, "now").mockReturnValue(at);
+      expect(await reportB("hash-a")).toEqual(KNOWN_PENDING);
+      vi.spyOn(Date, "now").mockReturnValue(at + 3_600_000);
+      expect(await reportB("hash-b")).toEqual({
+        slug: "minishell",
+        status: "changed",
+        name: null,
+        createdAt: null,
+        modifiedAt: null,
+        lastChangedAt: at + 3_600_000,
+        from: { subjectId: "900001", modifiedAt: SEED_DATE },
+        to: { subjectId: "900002", modifiedAt: null },
+      });
+      expect(subjectRow(d1, "minishell")).toEqual({
+        url: URL_B,
+        subjectId: "900002",
+        createdAt: null,
+        modifiedAt: null,
+        lastChangedAt: at + 3_600_000,
+      });
+      // both reporters are on record, each with the time of their report
+      expect(reportRows(d1, true)).toEqual([
+        { slug: "minishell", login: "hash-a", kind: "change", url: URL_B, at },
+        { slug: "minishell", login: "hash-b", kind: "change", url: URL_B, at: at + 3_600_000 },
+      ]);
+      // and the first one now reads it as known
+      expect(await reportB("hash-a")).toMatchObject({ status: "known", subjectId: "900002" });
+    });
+
+    it("needs the same link from both: two logins with two made-up links change nothing", async () => {
+      (globalThis as any).fetch = vi.fn(async () => new Response(null, { status: 404 }));
+      expect(await reportB("hash-a")).toEqual(KNOWN_PENDING);
+      const other = await handleSubjectsReport(
+        post("https://x/report", { items: [{ slug: "minishell", url: URL_C }] }),
+        env,
+        "hash-b",
+        sessionData(),
+      );
+      expect(((await other.json()) as { subjects: any[] }).subjects[0]).toEqual(KNOWN_PENDING);
+      expect(subjectRow(d1, "minishell")).toEqual(SEEDED);
+    });
+
+    it("forgets a pending link after 30 days", async () => {
+      (globalThis as any).fetch = vi.fn(async () => new Response(null, { status: 404 }));
+      const at = Date.UTC(2026, 10, 23, 9, 0, 0);
+      vi.spyOn(Date, "now").mockReturnValue(at);
+      await reportB("hash-a");
+      vi.spyOn(Date, "now").mockReturnValue(at + REPORT_RETENTION_MS + 1000);
+      expect(await reportB("hash-b")).toEqual(KNOWN_PENDING);
+      expect(subjectRow(d1, "minishell")).toEqual(SEEDED);
+      // the old report went with this write
+      expect(reportRows(d1)).toEqual([{ slug: "minishell", login: "hash-b", kind: "pending", url: URL_B }]);
+    });
+
+    it("a downloaded change drops the slug's pending links: a stale one cannot confirm a way back", async () => {
+      (globalThis as any).fetch = vi.fn(async () => new Response(null, { status: 404 }));
+      await reportB("hash-a");
+      // the subject really changes, to a third link the worker reads
+      mockPdfFetch(["D:20260901100900+02'00'"]);
+      const real = await handleSubjectsReport(
+        post("https://x/report", { items: [{ slug: "minishell", url: URL_C }] }),
+        env,
+        "hash-c",
+        sessionData(),
+      );
+      expect(((await real.json()) as { subjects: any[] }).subjects[0]).toMatchObject({
+        status: "changed",
+        modifiedAt: NEW_DATE,
+      });
+      expect(reportRows(d1)).toEqual([{ slug: "minishell", login: "hash-c", kind: "change", url: URL_C }]);
+      // one login alone reporting the old made-up link is the first again
+      (globalThis as any).fetch = vi.fn(async () => new Response(null, { status: 404 }));
+      expect(await reportB("hash-b")).toMatchObject({ status: "known", subjectId: "900003", pending: true });
+      expect(subjectRow(d1, "minishell")?.url).toBe(URL_C);
+    });
+  });
+
+  it("writes down who seeded a slug and who changed it", async () => {
+    mockPdfFetch(["D:20260811161924+02'00'", "D:20260901100900+02'00'"]);
+    for (const [login, url] of [["hash-a", URL_A], ["hash-b", URL_B]] as const) {
+      await handleSubjectsReport(
+        post("https://x/report", { items: [{ slug: "minishell", url }] }),
+        env,
+        login,
+        sessionData(),
+      );
+    }
+    expect(reportRows(d1)).toEqual([
+      { slug: "minishell", login: "hash-a", kind: "seed", url: URL_A },
+      { slug: "minishell", login: "hash-b", kind: "change", url: URL_B },
+    ]);
+  });
+
+  it("answers both of two reports of one change sent at once, and records it once", async () => {
+    putSubject(d1, "minishell", { url: URL_A, subjectId: "900001", createdAt: SEED_DATE, modifiedAt: SEED_DATE, lastChangedAt: null });
+    let release!: () => void;
+    const bothFetching = new Promise<void>((resolve) => (release = resolve));
+    let fetches = 0;
+    (globalThis as any).fetch = vi.fn(async () => {
+      if (++fetches === 2) release();
+      await bothFetching;
+      return pdfResponse("D:20260901100900+02'00'");
+    });
+    const report = (login: string) =>
+      handleSubjectsReport(
+        post("https://x/report", { items: [{ slug: "minishell", url: URL_B }] }),
+        env,
+        login,
+        sessionData(),
+      );
+    const [a, b] = await Promise.all([report("hash-a"), report("hash-b")]);
+    const entries = [
+      ((await a.json()) as { subjects: any[] }).subjects[0],
+      ((await b.json()) as { subjects: any[] }).subjects[0],
+    ];
+    expect(entries.map((e) => e.status)).toEqual(["changed", "changed"]);
+    // one change, one date: what the row holds
+    const row = subjectRow(d1, "minishell")!;
+    expect(entries.map((e) => e.lastChangedAt)).toEqual([row.lastChangedAt, row.lastChangedAt]);
+    expect(entries[0].from).toEqual({ subjectId: "900001", modifiedAt: SEED_DATE });
+  });
+
+  describe("new slugs per login", () => {
+    const seed = async (login: string, slug: string) => {
+      const res = await handleSubjectsReport(
+        post("https://x/report", { items: [{ slug, url: URL_A }] }),
+        env,
+        login,
+        sessionData(),
+      );
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { subjects: any[] }).subjects[0];
+    };
+
+    it("are capped a day: past it nothing is downloaded or seeded, for that login only", async () => {
+      const at = Date.UTC(2026, 10, 23, 9, 0, 0);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(at);
+      // a link that cannot be read is still seeded: what the cap is for
+      const calls: string[] = [];
+      (globalThis as any).fetch = vi.fn(async (url: string) => {
+        calls.push(url);
+        return new Response(null, { status: 404 });
+      });
+      for (let i = 0; i < MAX_SEEDS_PER_DAY; i++) {
+        // spread over the day: the limiter's minute is not what stops them
+        resetRateLimits();
+        expect((await seed("hash-a", `made-up-${i}`)).status).toBe("first");
+      }
+      resetRateLimits();
+      expect(await seed("hash-a", "one-too-many")).toEqual({
+        slug: "one-too-many",
+        status: "unknown",
+        reason: "seed_limit",
+      });
+      expect(calls).toHaveLength(MAX_SEEDS_PER_DAY);
+      expect(subjectCount(d1)).toBe(MAX_SEEDS_PER_DAY);
+      // a slug that exists is still answered, and another student still seeds
+      expect((await seed("hash-a", "made-up-0")).status).toBe("known");
+      expect((await seed("hash-b", "one-too-many")).status).toBe("first");
+      // 24 hours later the login seeds again
+      clock.mockReturnValue(at + 24 * 3_600_000 + 1000);
+      resetRateLimits();
+      expect((await seed("hash-a", "next-day")).status).toBe("first");
+    });
+
+    it("do not count for the login that lost a race to seed one", async () => {
+      let release!: () => void;
+      const bothFetching = new Promise<void>((resolve) => (release = resolve));
+      let fetches = 0;
+      (globalThis as any).fetch = vi.fn(async () => {
+        if (++fetches === 2) release();
+        await bothFetching;
+        return pdfResponse("D:20260811161924+02'00'");
+      });
+      const [a, b] = await Promise.all([seed("hash-a", "minishell"), seed("hash-b", "minishell")]);
+      const winner = a.status === "first" ? "hash-a" : "hash-b";
+      expect([a.status, b.status].sort()).toEqual(["first", "known"]);
+      expect(reportRows(d1)).toEqual([{ slug: "minishell", login: winner, kind: "seed", url: URL_A }]);
+    });
   });
 
   it("is known for an unchanged url without re-fetching the pdf", async () => {

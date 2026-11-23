@@ -4,6 +4,7 @@ import {
   handleCalendarToken,
   handleCalendarUpdate,
   MAX_ICS_BYTES,
+  MAX_REVOKED_LINKS,
 } from "../src/handlers/calendar";
 import { handlePrivateSettings } from "../src/handlers/settings";
 import type { Env, UserData } from "../src/types";
@@ -137,6 +138,24 @@ function signInAgain(d1: FakeD1, kv: FakeKV, login: string): void {
   addSession(d1, login, SESSION[login]);
 }
 
+/**
+ * Makes two registrations sent at once really overlap: the first to reach
+ * its writes waits until the other has passed its checks too, so both saw
+ * the table from before either wrote.
+ */
+function holdRegistrationsTogether(d1: FakeD1): void {
+  const batch = d1.batch.bind(d1);
+  let release: (() => void) | null = null;
+  let arrived = 0;
+  d1.batch = async (stmts) => {
+    if (stmts.some((s) => /INSERT INTO calendar_tokens/.test(s.sql))) {
+      if (++arrived === 1) await new Promise<void>((resolve) => (release = resolve));
+      else release?.();
+    }
+    return batch(stmts);
+  };
+}
+
 describe("calendar links", () => {
   it("serves both feed forms privately cached and never sniffed", async () => {
     const { env } = setup();
@@ -204,6 +223,65 @@ describe("calendar links", () => {
     expect((await register(env, BOB, T1)).status).toBe(409);
     expect((await register(env, ALICE, T1)).status).toBe(409);
     expect((await feed(env, T1)).status).toBe(404);
+  });
+
+  it("answers both of two identical registrations sent at once, one live link", async () => {
+    // Both find no row, then insert: the second threw on the primary key.
+    const { env, d1 } = setup();
+    await register(env, ALICE, T1);
+    holdRegistrationsTogether(d1);
+    const [a, b] = await Promise.all([register(env, ALICE, T2), register(env, ALICE, T2)]);
+    expect([a.status, b.status]).toEqual([200, 200]);
+    expect(await a.json()).toEqual({ ok: true });
+    expect(await b.json()).toEqual({ ok: true });
+    expect(d1.rows("SELECT token, revoked_at IS NULL AS live FROM calendar_tokens ORDER BY token")).toEqual([
+      { token: T1, live: 0 },
+      { token: T2, live: 1 },
+    ]);
+    expect((await feed(env, T2)).status).toBe(200);
+  });
+
+  it("two logins registering one token at once: one gets it, the other a 409 and keeps its own link", async () => {
+    const { env, d1 } = setup();
+    await register(env, ALICE, T1);
+    await register(env, BOB, LEGACY);
+    holdRegistrationsTogether(d1);
+    const [a, b] = await Promise.all([register(env, ALICE, T2), register(env, BOB, T2)]);
+    expect([a.status, b.status].sort()).toEqual([200, 409]);
+    const [winner, loser] = a.status === 200 ? [ALICE, BOB] : [BOB, ALICE];
+    expect(await liveToken(env, winner)).toBe(T2);
+    // the link of the one who lost was not revoked for a registration that failed
+    expect(await liveToken(env, loser)).toBe(loser === ALICE ? T1 : LEGACY);
+  });
+
+  it("keeps the newest revoked links of a login, not one more row per regenerate for good", async () => {
+    const { env, d1 } = setup();
+    // links revoked one second apart, oldest first, and Bob's own
+    for (let i = 0; i < MAX_REVOKED_LINKS + 5; i++) {
+      d1.raw
+        .prepare("INSERT INTO calendar_tokens (token, login_hash, revoked_at, created_at) VALUES (?, ?, ?, ?)")
+        .run(`old-link-${String(i).padStart(2, "0")}-padding`, ALICE, 1_000 + i, 1_000 + i);
+    }
+    d1.raw
+      .prepare("INSERT INTO calendar_tokens (token, login_hash, revoked_at) VALUES ('bob-old-link-padding', ?, 5)")
+      .run(BOB);
+    await register(env, ALICE, T1);
+    expect((await register(env, ALICE, T2)).status).toBe(200);
+
+    const revoked = d1
+      .rows("SELECT token FROM calendar_tokens WHERE login_hash = ? AND revoked_at IS NOT NULL ORDER BY revoked_at, token", ALICE)
+      .map((r) => r.token);
+    expect(revoked).toHaveLength(MAX_REVOKED_LINKS);
+    // the link just replaced is kept, the oldest ones went
+    expect(revoked).toContain(T1);
+    expect(revoked).not.toContain("old-link-00-padding");
+    expect(revoked).toContain(`old-link-${MAX_REVOKED_LINKS + 4}-padding`);
+    expect(await liveToken(env, ALICE)).toBe(T2);
+    // a kept tombstone still cannot be registered, by anyone
+    expect((await register(env, BOB, T1)).status).toBe(409);
+    expect(d1.rows("SELECT token FROM calendar_tokens WHERE login_hash = ?", BOB)).toEqual([
+      { token: "bob-old-link-padding" },
+    ]);
   });
 
   it("rejects malformed tokens and requires a session", async () => {

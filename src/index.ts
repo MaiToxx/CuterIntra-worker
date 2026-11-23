@@ -31,6 +31,7 @@ import {
   jsonRes,
   isLoginHash,
   isOriginAllowed,
+  isReadMethod,
   methodNotAllowedRes,
   notFoundRes,
   serverErrorRes,
@@ -48,13 +49,50 @@ import {
  */
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    let response: Response;
     try {
-      return await route(request, env);
+      response = await route(request, env);
     } catch (e) {
-      return serverErrorRes(e, env, request);
+      response = serverErrorRes(e, env, request);
     }
+    return isPrivateAnswer(request) ? withNoStore(response) : response;
   },
 };
+
+/** An answer of a private route; a preflight carries no one's data. */
+function isPrivateAnswer(request: Request): boolean {
+  if (request.method === "OPTIONS") return false;
+  try {
+    return new URL(request.url).pathname.startsWith("/api/v1/private/");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Settings, sessions, evaluations, guest lists: one student's data behind
+ * their session, answered without a Cache-Control, so a browser was free to
+ * keep a copy on disk and serve it again by heuristics. Set here rather than
+ * in each handler, so a new private route cannot forget it. An answer that
+ * says how it may be cached keeps what it says; the public routes (visuals,
+ * /img/, /gh/, the maps) never get here.
+ */
+function withNoStore(response: Response): Response {
+  if (response.headers.has("Cache-Control")) return response;
+  try {
+    response.headers.set("Cache-Control", "no-store");
+    return response;
+  } catch {
+    // immutable headers (an answer passed through from a fetch): copy it
+    const headers = new Headers(response.headers);
+    headers.set("Cache-Control", "no-store");
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+}
 
 /**
  * Routes that name a user through `login=<hash>`. The private ones check the
@@ -134,6 +172,9 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   const calMatch = url.pathname.match(/^\/calendar\/([^\/]+)\.ics$/);
   if (calMatch) {
+    // A feed is only ever read: a POST or a DELETE to a link was answered
+    // the calendar, two D1 reads included.
+    if (!isReadMethod(request)) return methodNotAllowedRes();
     return handleCalendarIcs(calMatch[1], env);
   }
 

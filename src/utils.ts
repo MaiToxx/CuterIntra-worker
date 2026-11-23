@@ -81,6 +81,15 @@ export const errorRes = (
 export const methodNotAllowedRes = () =>
   errorRes("bad_request", "Method not allowed", 405);
 
+/**
+ * GET or HEAD: what the public file routes (/gh/, the cluster maps, the
+ * calendar feeds) answer. HEAD is what a calendar client or a link checker
+ * sends first; the runtime drops the body. OPTIONS never gets here: the
+ * router answers every preflight itself.
+ */
+export const isReadMethod = (request: Request): boolean =>
+  request.method === "GET" || request.method === "HEAD";
+
 export const notFoundRes = () => errorRes("not_found", "Not found", 404);
 
 /**
@@ -136,18 +145,23 @@ export const kvBusyRes = () =>
     "Retry-After": "2",
   });
 
-/** Env keys whose values must never appear in a response body. */
+/** Env keys whose values must never appear in a log line. */
 const SECRET_ENV_KEYS = ["ANNOUNCEMENT_SECRET", "FT_CLIENT_SECRET"] as const;
+
+/** The body of every unhandled error: the detail is in the log only. */
+export const SERVER_ERROR_MESSAGE = "Internal error";
 
 /**
  * Answer for an exception nothing else caught. Without it the runtime serves
  * its own HTML error page with no CORS header, which the extension can only
- * read as "could not reach the server". The body carries the message alone
- * (never the stack), cut short, with every configured secret blanked out in
- * case an upstream error echoed one back. The log line names the method and
- * path so a failing route can be told apart in Workers Logs, but never the
- * query string (login hashes, calendar tokens), and never a secret part of
- * the path either: see redactPath().
+ * read as "could not reach the server". The body says nothing about the
+ * exception: its message used to be sent as is, and a D1 or KV error names
+ * tables, columns, SQL and keys to whoever calls a public route. The detail
+ * goes to the log line, with every configured secret blanked out in case an
+ * upstream error echoed one back. That line names the method and path so a
+ * failing route can be told apart in Workers Logs, but never the query string
+ * (login hashes, calendar tokens), and never a secret part of the path
+ * either: see redactPath().
  */
 /**
  * A path as it may appear in the logs: the calendar link's token (the secret
@@ -178,17 +192,14 @@ export function serverErrorRes(
   }
   const name = e instanceof Error ? e.name : typeof e;
   let message = e instanceof Error ? e.message : String(e);
-  console.error(`[worker] unhandled error: ${where} ${name}: ${message}`);
   for (const key of SECRET_ENV_KEYS) {
     const secret = env[key];
     if (typeof secret === "string" && secret.length >= 6) {
       message = message.split(secret).join("[redacted]");
     }
   }
-  return jsonRes(
-    { error: "server_error", message: message.slice(0, 200) },
-    500,
-  );
+  console.error(`[worker] unhandled error: ${where} ${name}: ${message}`);
+  return jsonRes({ error: "server_error", message: SERVER_ERROR_MESSAGE }, 500);
 }
 
 /**

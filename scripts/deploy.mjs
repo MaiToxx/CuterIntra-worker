@@ -6,6 +6,7 @@
  * to deploy:
  *
  *  - a tree with uncommitted changes (what goes live must be a commit);
+ *  - a commit that is not on origin/main (what goes live must be pushed);
  *  - when the tests or the type check fail;
  *  - while migrations/ holds a file the live database has not applied: the
  *    worker would answer 500 on the routes that need the new tables. It
@@ -17,7 +18,8 @@
  * prints how to roll back.
  *
  *   npm run deploy                 checks, then deploys
- *   npm run deploy -- --dry-run    checks (not the live migrations), then
+ *   npm run deploy -- --dry-run    checks (not the live migrations; an
+ *                                  unpushed commit only gets a note), then
  *                                  `wrangler deploy --dry-run`: builds,
  *                                  uploads nothing
  *
@@ -31,6 +33,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const DATABASE = "better-intra-d1";
+/** The remote branch a deployed commit must be on. */
+export const MAIN_BRANCH = "origin/main";
 export const APPLIED_MIGRATIONS_QUERY = "SELECT name FROM d1_migrations ORDER BY id";
 /** The Cloudflare API caps a version message; wrangler does not check. */
 export const MAX_MESSAGE_LENGTH = 100;
@@ -112,8 +116,20 @@ export function deploy({
   }
   const sha = git("rev-parse", "--short", "HEAD").stdout.trim();
   const subject = git("log", "-1", "--format=%s").stdout.trim();
-  if (!git("branch", "-r", "--contains", "HEAD").stdout.trim()) {
-    log(`Note: ${sha} is not on any remote branch yet; push it so the live version can be found in the repository.`);
+  // What goes live must be what the repository shows on main: an unpushed
+  // commit only got a note here, and the live worker then ran code nobody
+  // else could read, and that CI never saw. origin/main as this clone last
+  // saw it (no fetch: a push updates it). A dry run uploads nothing, so it
+  // keeps the note and can check a commit before it is pushed.
+  const onMain = git("branch", "-r", "--contains", "HEAD")
+    .stdout.split("\n")
+    .some((line) => line.trim() === MAIN_BRANCH);
+  if (!onMain) {
+    if (!dryRun) {
+      error(`Refusing to deploy: ${sha} is not on ${MAIN_BRANCH}. Push it first (git push origin main), so the live version is a commit of the repository's main branch.`);
+      return 1;
+    }
+    log(`Note: ${sha} is not on ${MAIN_BRANCH} yet; a real deploy will refuse it until it is pushed.`);
   }
 
   for (const [name, tool, args] of [

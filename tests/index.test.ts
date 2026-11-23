@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import worker from "../src/index";
 import type { Env } from "../src/types";
-import { FakeKV, FakeRateLimit, makeEnv } from "./helpers/fake-env";
+import { FakeKV, FakeRateLimit, addSession, makeEnv, tokenHash } from "./helpers/fake-env";
 import { readFixture } from "./helpers/fixtures";
 import { LIMITS, resetRateLimits } from "../src/rate-limit";
+import { resetStatsCache } from "../src/handlers/stats";
 
 const LOGIN = "d".repeat(64);
 const OTHER = "e".repeat(64);
@@ -44,10 +45,25 @@ describe("catch-all error handler", () => {
     expect(res.status).toBe(500);
     expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
     expect(res.headers.get("Content-Type")).toBe("application/json");
-    expect(await res.json()).toEqual({
-      error: "server_error",
-      message: "KV put() limit exceeded for the day.",
-    });
+    // the exception's own text stays in the log
+    expect(await res.json()).toEqual({ error: "server_error", message: "Internal error" });
+  });
+
+  it("says nothing of a D1 error to the caller of a public route", async () => {
+    resetStatsCache();
+    const { env, d1 } = seeded();
+    d1.prepare = () => {
+      throw new Error("D1_ERROR: no such table: public_visuals: SQLITE_ERROR");
+    };
+    const res = await worker.fetch(
+      new Request(`https://w.test/api/v1/public/stats`),
+      env,
+    );
+    expect(res.status).toBe(500);
+    const text = await res.text();
+    expect(text).not.toMatch(/D1_ERROR|SQLITE|public_visuals/);
+    expect(JSON.parse(text)).toEqual({ error: "server_error", message: "Internal error" });
+    expect(String(errorSpy.mock.calls[0][0])).toContain("no such table: public_visuals");
   });
 
   it("logs the method and path of the failed route, never the query string", async () => {
@@ -72,7 +88,7 @@ describe("catch-all error handler", () => {
     expect(line).not.toContain("?");
   });
 
-  it("never puts a stack trace or a configured secret in the body", async () => {
+  it("never puts a configured secret in the body or in the log line", async () => {
     const secret = "s3cr3t-announcement-value";
     const { env, kv } = seeded({ ANNOUNCEMENT_SECRET: secret });
     kv.get = async () => {
@@ -85,8 +101,10 @@ describe("catch-all error handler", () => {
     expect(res.status).toBe(500);
     const text = await res.text();
     expect(text).not.toContain(secret);
-    expect(text).toContain("[redacted]");
-    expect(text).not.toMatch(/\bat .*\.ts/);
+    expect(text).not.toContain("upstream said");
+    const line = String(errorSpy.mock.calls[0][0]);
+    expect(line).toContain("upstream said [redacted]");
+    expect(line).not.toContain(secret);
   });
 
   it("keeps normal responses untouched", async () => {
@@ -523,6 +541,162 @@ describe("error bodies", () => {
       expect(await missing.json()).toEqual({ error: "not_found", message: "Failed to fetch upstream" });
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("the read-only public routes", () => {
+  const SVG = `<svg xmlns="http://www.w3.org/2000/svg"></svg>`;
+  const MAP = `/api/v1/cluster/svg?url=${encodeURIComponent("https://cdn.intra.42.fr/cluster/image/104/k0.svg")}`;
+  const LINK = "44444444-4444-4444-8444-444444444444";
+  let fetchMock: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    resetRateLimits();
+    fetchMock = vi.fn(async (url: string) =>
+      String(url).endsWith(".svg")
+        ? new Response(SVG, { status: 200, headers: { "Content-Type": "image/svg+xml" } })
+        : new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  function withLink() {
+    const made = seeded();
+    made.d1.raw.exec(`INSERT INTO calendar_tokens (token, login_hash) VALUES ('${LINK}', '${LOGIN}')`);
+    return made;
+  }
+
+  for (const path of ["/gh/campuses/campuses.json", MAP, `/calendar/${LINK}.ics`]) {
+    const name = path.split("?")[0].replace(LINK, "<token>");
+    it(`${name} answers GET and HEAD`, async () => {
+      const { env } = withLink();
+      for (const method of ["GET", "HEAD"]) {
+        const res = await worker.fetch(new Request(`https://w.test${path}`, { method }), env);
+        expect({ method, status: res.status }).toEqual({ method, status: 200 });
+      }
+    });
+
+    it(`${name} refuses every other method with 405, before any fetch or query`, async () => {
+      const { env, d1 } = withLink();
+      for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+        const res = await worker.fetch(new Request(`https://w.test${path}`, { method }), env);
+        expect({ method, status: res.status }).toEqual({ method, status: 405 });
+        expect(await res.json()).toEqual({ error: "bad_request", message: "Method not allowed" });
+        expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(d1.prepared).toEqual([]);
+    });
+
+    it(`${name} still answers its preflight`, async () => {
+      const { env } = withLink();
+      const res = await worker.fetch(
+        new Request(`https://w.test${path}`, {
+          method: "OPTIONS",
+          headers: { Origin: "https://profile-v3.intra.42.fr" },
+        }),
+        env,
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Access-Control-Allow-Methods")).toContain("GET");
+    });
+  }
+});
+
+describe("Cache-Control of the private answers", () => {
+  const auth = { Authorization: `Bearer ${SESSION}` };
+  const APP = { FT_CLIENT_ID: "u-s4t2ud-" + "a".repeat(64), FT_CLIENT_SECRET: "s-s4t2ud-" + "b".repeat(64) };
+  beforeEach(() => resetRateLimits());
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("is no-store on every private route, success or error, whatever the body", async () => {
+    // 42 unreachable: the four 42 routes answer their own errors
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 500 })));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { env } = seeded(APP);
+    const cases: Array<[string, RequestInit]> = [
+      [`/api/v1/private/settings?login=${LOGIN}`, { headers: auth }],
+      [`/api/v1/private/settings?login=${LOGIN}&fields=meta`, { headers: auth }],
+      [`/api/v1/private/settings?login=${LOGIN}`, { method: "POST", headers: auth, body: JSON.stringify({ settings: { A: 2 } }) }],
+      [`/api/v1/private/settings?login=${LOGIN}`, { method: "POST", headers: auth, body: JSON.stringify({ settings: { A: 3 }, baseRev: 0 }) }],
+      [`/api/v1/private/settings?login=${LOGIN}`, {}],
+      [`/api/v1/private/settings?login=${LOGIN}`, { headers: { Authorization: "Bearer forged" } }],
+      [`/api/v1/private/settings`, { headers: auth }],
+      [`/api/v1/private/sessions?login=${LOGIN}`, { headers: auth }],
+      [`/api/v1/private/sessions?login=${LOGIN}&others=true`, { method: "DELETE", headers: auth }],
+      [`/api/v1/private/subjects/state?login=${LOGIN}&slugs=libft`, { headers: auth }],
+      [`/api/v1/private/images?login=${LOGIN}&slot=avatar`, { method: "DELETE", headers: auth }],
+      [`/api/v1/private/logtime/history?login=${LOGIN}&user=someone`, { headers: auth }],
+      [`/api/v1/private/evaluations?login=${LOGIN}&user=someone&part=stats`, { headers: auth }],
+      [`/api/v1/private/coalitions?login=${LOGIN}&user=someone`, { headers: auth }],
+      [`/api/v1/private/events/attendees?login=${LOGIN}&user=someone&event=1`, { headers: auth }],
+      [`/api/v1/private/nowhere?login=${LOGIN}`, { headers: auth }],
+    ];
+    for (const [path, init] of cases) {
+      const res = await worker.fetch(new Request(`https://w.test${path}`, init), env);
+      expect({ path, cache: res.headers.get("Cache-Control") }).toEqual({ path, cache: "no-store" });
+    }
+  });
+
+  it("is no-store on what the 42 routes answer from 42", async () => {
+    const user = "alepayen";
+    const login = tokenHash(user);
+    const made = makeEnv({ vars: APP });
+    addSession(made.d1, login, SESSION);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        new Response(
+          JSON.stringify(String(url).endsWith("/oauth/token") ? { access_token: "t", expires_in: 7200 } : {}),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
+    const res = await worker.fetch(
+      new Request(`https://w.test/api/v1/private/logtime/history?login=${login}&user=${user}`, { headers: auth }),
+      made.env,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+  });
+
+  it("is no-store on an unhandled error of a private route", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { env, d1 } = seeded();
+    d1.prepare = () => {
+      throw new Error("D1 down");
+    };
+    const res = await worker.fetch(
+      new Request(`https://w.test/api/v1/private/settings?login=${LOGIN}`, { headers: auth }),
+      env,
+    );
+    expect(res.status).toBe(500);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+  });
+
+  it("leaves the public answers, the images, the feeds and the preflights as they were", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 200 })));
+    const { env, kv, d1 } = seeded();
+    kv.data.set(`img:${LOGIN}:avatar`, new Uint8Array([1, 2, 3]).buffer);
+    kv.meta.set(`img:${LOGIN}:avatar`, { type: "image/png", v: 7 });
+    d1.raw.exec(`INSERT INTO calendar_tokens (token, login_hash) VALUES ('link-token-0123456789', '${LOGIN}')`);
+    const cases: Array<[string, RequestInit, string | null]> = [
+      [`/api/v1/public/visuals?login=${LOGIN}`, {}, "public, max-age=300"],
+      ["/api/v1/public/features", {}, "public, max-age=300"],
+      ["/api/v1/public/stats", {}, "public, max-age=600"],
+      [`/img/${LOGIN}/avatar?v=7`, {}, "public, max-age=31536000, immutable"],
+      ["/gh/campuses/campuses.json", {}, "public, max-age=3600"],
+      ["/calendar/link-token-0123456789.ics", {}, "private, max-age=3600"],
+      ["/nowhere", {}, null],
+      [`/api/v1/private/settings?login=${LOGIN}`, { method: "OPTIONS" }, null],
+      // a private answer that already says how it is cached keeps its own
+      [`/api/v1/private/calendar/token?login=${LOGIN}`, { headers: auth }, "no-store"],
+      [`/api/v1/private/export?login=${LOGIN}`, { headers: auth }, "no-store"],
+    ];
+    for (const [path, init, cache] of cases) {
+      const res = await worker.fetch(new Request(`https://w.test${path}`, init), env);
+      expect({ path, cache: res.headers.get("Cache-Control") }).toEqual({ path, cache });
     }
   });
 });

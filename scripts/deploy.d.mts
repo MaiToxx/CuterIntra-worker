@@ -1,5 +1,6 @@
 /** Types of scripts/deploy.mjs, for the tests. */
 export declare const DATABASE: string;
+export declare const MAIN_BRANCH: string;
 export declare const APPLIED_MIGRATIONS_QUERY: string;
 export declare const MAX_MESSAGE_LENGTH: number;
 export declare const LIVE_READ_ATTEMPTS: number;

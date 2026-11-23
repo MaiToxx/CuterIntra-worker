@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   APPLIED_MIGRATIONS_QUERY,
+  MAIN_BRANCH,
   MAX_MESSAGE_LENGTH,
   deploy,
   parseAppliedMigrations,
@@ -159,13 +160,41 @@ describe("scripts/deploy.mjs", () => {
     expect(go()).toBe(3);
   });
 
-  it("only warns about a commit not pushed yet", () => {
-    const { calls, lines, go } = fakeRun(undefined, (tool, args) =>
-      tool === "git" && args[0] === "branch" ? ok("") : undefined,
+  for (const [what, branches] of [
+    ["not pushed yet", ""],
+    ["pushed to another branch only", "  origin/fix-subjects\n  fork/main\n  origin/main-old\n"],
+  ] as const) {
+    it(`refuses a commit ${what}, before the tests and the live database`, () => {
+      const { calls, errors, go } = fakeRun(undefined, (tool, args) =>
+        tool === "git" && args[0] === "branch" ? ok(branches) : undefined,
+      );
+      expect(go()).toBe(1);
+      expect(errors.join("\n")).toContain(`abc1234 is not on ${MAIN_BRANCH}`);
+      expect(errors.join("\n")).toContain("git push origin main");
+      expect(calls.every((c) => c.tool === "git")).toBe(true);
+      expect(deployCall(calls)).toBeUndefined();
+    });
+  }
+
+  it("deploys a commit that is on origin/main among other branches", () => {
+    const { calls, go } = fakeRun(undefined, (tool, args) =>
+      tool === "git" && args[0] === "branch"
+        ? ok("  origin/HEAD -> origin/main\n  origin/fix-subjects\n  origin/main\n")
+        : undefined,
     );
     expect(go()).toBe(0);
-    expect(lines.join("\n")).toContain("not on any remote branch");
+    expect(calls.find((c) => c.args[0] === "branch")!.args).toEqual(["branch", "-r", "--contains", "HEAD"]);
     expect(deployCall(calls)).toBeDefined();
+  });
+
+  it("dry run: an unpushed commit only gets a note, since nothing is uploaded", () => {
+    const { calls, lines, errors, go } = fakeRun(undefined, (tool, args) =>
+      tool === "git" && args[0] === "branch" ? ok("") : undefined,
+    );
+    expect(go(true)).toBe(0);
+    expect(errors).toEqual([]);
+    expect(lines.join("\n")).toContain(`abc1234 is not on ${MAIN_BRANCH} yet`);
+    expect(deployCall(calls)!.args.at(-1)).toBe("--dry-run");
   });
 
   it("dry run: same checks but the live one, and wrangler's own --dry-run", () => {

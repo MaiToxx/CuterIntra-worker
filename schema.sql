@@ -36,6 +36,21 @@ CREATE TABLE IF NOT EXISTS subjects (
   last_changed_at INTEGER
 );
 
+-- Who reported what to the subject tracker (src/handlers/subjects.ts,
+-- migrations/0006): the login that seeded a slug ('seed'), a new link waiting
+-- for a second login to report it too ('pending'), the logins whose report
+-- replaced a link ('change'). reported_at in milliseconds. Kept 30 days.
+CREATE TABLE IF NOT EXISTS subject_reports (
+  slug TEXT NOT NULL,
+  login_hash TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  url TEXT NOT NULL,
+  reported_at INTEGER NOT NULL,
+  PRIMARY KEY (slug, login_hash, kind)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS subject_reports_login ON subject_reports (login_hash, kind, reported_at);
+
 CREATE TABLE IF NOT EXISTS calendar_ics (
   login_hash TEXT NOT NULL,
   ics_body TEXT NOT NULL,
@@ -44,7 +59,8 @@ CREATE TABLE IF NOT EXISTS calendar_ics (
 );
 
 -- One live calendar link per login (revoked_at IS NULL); revoked tokens stay
--- as tombstones so they can never be registered again. Also created on first
+-- as tombstones so they cannot be registered again, the newest 20 per login
+-- (older ones go with the login's next registration). Also created on first
 -- use by src/handlers/calendar.ts.
 CREATE TABLE IF NOT EXISTS calendar_tokens (
   token TEXT PRIMARY KEY,

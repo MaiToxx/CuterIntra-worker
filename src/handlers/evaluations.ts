@@ -62,7 +62,17 @@ export interface UpcomingEvaluation {
   project: string | null;
 }
 
-const statsCache = new Map<string, { at: number; value: StatsPart }>();
+/**
+ * More evaluations given than MAX_PAGES holds. Kept in the cache like an
+ * answer: it will not change within the hour, and finding it out costs
+ * MAX_PAGES calls of the shared quota, which every view of that student's
+ * profile used to spend again.
+ */
+const TOO_MANY = "too_many";
+const tooManyEvaluationsRes = () =>
+  errorRes("server_error", "Too many evaluations to count", 502);
+
+const statsCache = new Map<string, { at: number; value: StatsPart | typeof TOO_MANY }>();
 const upcomingCache = new Map<string, { at: number; value: UpcomingEvaluation[] }>();
 const pointsCache = new Map<string, { at: number; value: PointsEntry[] }>();
 /** Project id → name: names do not change, and one costs a request. */
@@ -136,7 +146,11 @@ function failure(res: Extract<FtResult, { ok: false }>): Response {
   return errorRes("server_error", "The 42 API did not answer", 502);
 }
 
-async function readStats(env: Env, user: string, who: string): Promise<StatsPart | Response> {
+async function readStats(
+  env: Env,
+  user: string,
+  who: string,
+): Promise<StatsPart | typeof TOO_MANY | Response> {
   const base = `/v2/users/${encodeURIComponent(user)}/scale_teams`;
   const given: ScaleTeam[] = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
@@ -146,7 +160,7 @@ async function readStats(env: Env, user: string, who: string): Promise<StatsPart
     given.push(...batch);
     if (batch.length < PAGE_SIZE) break;
     // Past the cap the totals would be too low and still look real.
-    if (page === MAX_PAGES) return errorRes("server_error", "Too many evaluations to count", 502);
+    if (page === MAX_PAGES) return TOO_MANY;
   }
   const received = await ftGet(
     env, who,
@@ -263,12 +277,14 @@ export async function handleEvaluations(
 
   if (part === "stats") {
     const hit = statsCache.get(loginParam);
-    if (hit && Date.now() - hit.at < STATS_CACHE_MS) return jsonRes(hit.value);
+    if (hit && Date.now() - hit.at < STATS_CACHE_MS) {
+      return hit.value === TOO_MANY ? tooManyEvaluationsRes() : jsonRes(hit.value);
+    }
     if (await rateLimited(env, "write", loginParam)) return tooManyRes();
     const value = await readStats(env, user, who);
     if (value instanceof Response) return value;
     remember(statsCache, loginParam, value);
-    return jsonRes(value);
+    return value === TOO_MANY ? tooManyEvaluationsRes() : jsonRes(value);
   }
 
   if (part === "points") {

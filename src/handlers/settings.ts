@@ -1,7 +1,14 @@
 import { Env, UserData } from "../types";
 import { deleteCalendarData } from "./calendar";
 import { deleteUserImages } from "./images";
-import { budgetRes, spendKvWrite } from "../budget";
+import {
+  budgetRes,
+  DAILY_KV_DELETES_PER_LOGIN_WIPE,
+  DAILY_KV_DELETES_WIPE,
+  spendKvDeletes,
+  spendKvWrite,
+  WIPE_KV_DELETES,
+} from "../budget";
 import { clientKey, rateLimited, tooManyRes } from "../rate-limit";
 import {
   deletePublicRowStatement,
@@ -539,6 +546,18 @@ export async function handlePrivateSettings(
     const url = new URL(request.url);
     if (url.searchParams.get("all") === "true") {
       if (await rateLimited(env, "write", loginParam)) return tooManyRes();
+      // The four KV deletes below are counted before anything is removed: a
+      // wipe refused here has changed nothing, and the answer says when to
+      // run it again. Past the image deletes' caps on purpose (see
+      // DAILY_KV_DELETES_PER_LOGIN_WIPE in src/budget.ts).
+      if (
+        !(await spendKvDeletes(env, loginParam, WIPE_KV_DELETES, {
+          loginCap: DAILY_KV_DELETES_PER_LOGIN_WIPE,
+          globalCap: DAILY_KV_DELETES_WIPE,
+        }))
+      ) {
+        return budgetRes();
+      }
       // Calendar first, then the D1 rows, the images and the record, and the
       // sessions last: if a step fails, the session needed to retry is still
       // there.
@@ -547,14 +566,17 @@ export async function handlePrivateSettings(
       // stats; "Wipe all data" must take the student out of them too. The
       // public copy of the settings goes with them, before the record, so
       // visitors never see a wiped look. The day's kv_write_budget rows
-      // stay (two days at most), and the hour's ft_call_budget rows (a day):
-      // wiping must not reset a cap.
+      // stay (two days at most), the hour's ft_call_budget rows (a day) and
+      // the login's subject_reports rows (30 days): wiping must not reset a
+      // cap, nor erase who rewrote a row every student shares.
       await env.better_intra_d1.batch([
         env.better_intra_d1.prepare("DELETE FROM users WHERE hash = ?").bind(loginParam),
         deletePublicRowStatement(env, loginParam),
       ]);
-      // Uploaded images: after the D1 steps, which are the ones that can
-      // fail, so a retry finds nothing half-deleted.
+      // Uploaded images: after the D1 steps. A delete KV refuses throws
+      // (the catch-all's 500, like the record's delete below): the sessions
+      // are still there, so the wipe can be run again, and it never answers
+      // success with an image still public.
       await deleteUserImages(env, loginParam);
       await env.BETTER_INTRA_KV.delete(loginParam);
       await deleteAllSessions(env, loginParam);

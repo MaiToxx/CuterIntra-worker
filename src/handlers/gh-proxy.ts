@@ -1,4 +1,10 @@
-import { corsHeaders, errorRes, FETCH_DEADLINES } from "../utils";
+import {
+  corsHeaders,
+  errorRes,
+  FETCH_DEADLINES,
+  isReadMethod,
+  methodNotAllowedRes,
+} from "../utils";
 
 const SOURCES = [
   "https://raw.githubusercontent.com/MaiToxx/CuterIntra/main",
@@ -43,6 +49,9 @@ export function isBadPath(rawPath: string): boolean {
 }
 
 export async function handleGhProxy(request: Request): Promise<Response> {
+  // A read-only proxy: any other method used to be answered like a GET,
+  // two upstream fetches included.
+  if (!isReadMethod(request)) return methodNotAllowedRes();
   const url = new URL(request.url);
   const path = url.pathname.replace(/^\/gh\//, "");
   if (!path) return errorRes("bad_request", "Missing path", 400);

@@ -107,9 +107,15 @@ interface PdfMeta {
  */
 const PDF_TIMED_OUT = "timed_out";
 
+/** "%PDF-": how every PDF starts. */
+const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d];
+
 /**
  * The PDF's dates, null when it cannot be read (an error status, a redirect
- * off the subject hosts, over 16 MB, a network error), or PDF_TIMED_OUT.
+ * off the subject hosts, over 16 MB, a network error, a body that is not a
+ * PDF), or PDF_TIMED_OUT. Dates, even both null, mean the worker downloaded
+ * a PDF at that link: the one proof it has that the link exists. A 200 that
+ * is not a PDF (a challenge or sign-in page) proves nothing.
  */
 async function fetchPdfMetadata(url: string): Promise<PdfMeta | null | typeof PDF_TIMED_OUT> {
   try {
@@ -121,7 +127,7 @@ async function fetchPdfMetadata(url: string): Promise<PdfMeta | null | typeof PD
       return null;
     }
     const buf = await readBodyCapped(res, PDF_MAX_BYTES);
-    if (!buf) return null;
+    if (!buf || !PDF_MAGIC.every((byte, i) => buf[i] === byte)) return null;
     const text = new TextDecoder("iso-8859-1").decode(buf);
     const creationMatch = text.match(/\/CreationDate\s*\(([^)]*)\)/);
     const modifiedMatch = text.match(/\/ModDate\s*\(([^)]*)\)/);
@@ -170,25 +176,91 @@ async function loadSubjects(
 }
 
 /**
+ * Who reported what (migrations/0006_subject_reports.sql). The registry is
+ * one row per slug shared by every student, and a report used to rewrite it
+ * with nothing kept of who sent it.
+ */
+type ReportKind = "seed" | "pending" | "change";
+
+/** How long a report is kept, and how long a pending link waits for a second login. */
+export const REPORT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * New slugs one login may seed in 24 hours. A seed with a link the worker
+ * cannot read is still accepted (see below), so without a bound one login
+ * could fill the registry with made-up slugs at the rate limit, 14,400 rows a
+ * day. A student opens a handful of projects they had never opened in a day;
+ * past the cap the report answers "unknown" (no date, like a failed report)
+ * and the next student to open that project seeds it.
+ */
+export const MAX_SEEDS_PER_DAY = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function reportStatement(
+  env: Env,
+  slug: string,
+  loginHash: string,
+  kind: ReportKind,
+  url: string,
+  at: number,
+): D1PreparedStatement {
+  return env.better_intra_d1
+    .prepare(
+      "INSERT OR REPLACE INTO subject_reports (slug, login_hash, kind, url, reported_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(slug, loginHash, kind, url, at);
+}
+
+/** Rides on every write to subject_reports: the table keeps 30 days. */
+function pruneReportsStatement(env: Env, now: number): D1PreparedStatement {
+  return env.better_intra_d1
+    .prepare("DELETE FROM subject_reports WHERE reported_at < ?")
+    .bind(now - REPORT_RETENTION_MS);
+}
+
+async function seedsToday(env: Env, loginHash: string, now: number): Promise<number> {
+  const row = await env.better_intra_d1
+    .prepare(
+      "SELECT COUNT(*) AS n FROM subject_reports WHERE login_hash = ? AND kind = 'seed' AND reported_at >= ?",
+    )
+    .bind(loginHash, now - DAY_MS)
+    .first<{ n: number }>();
+  return row?.n ?? 0;
+}
+
+/**
  * Seeds the slug, unless a concurrent first report seeded it since this one
  * found no row (the PDF download in between takes seconds): false then. A
- * plain INSERT threw on the primary key and that reporter got a 500.
+ * plain INSERT threw on the primary key and that reporter got a 500. The
+ * seed is written down with its reporter in the same transaction.
  */
 async function insertSubject(
   env: Env,
   slug: string,
+  loginHash: string,
   url: string,
   subjectId: string | null,
   createdAt: number | null,
   modifiedAt: number | null,
+  now: number,
 ): Promise<boolean> {
-  const { meta } = await env.better_intra_d1
-    .prepare(
-      "INSERT INTO subjects (slug, url, subject_id, created_at, modified_at, last_changed_at) VALUES (?, ?, ?, ?, ?, NULL) ON CONFLICT(slug) DO NOTHING",
-    )
-    .bind(slug, url, subjectId, createdAt, modifiedAt)
+  const db = env.better_intra_d1;
+  const [, inserted] = await db.batch([
+    reportStatement(env, slug, loginHash, "seed", url, now),
+    db
+      .prepare(
+        "INSERT INTO subjects (slug, url, subject_id, created_at, modified_at, last_changed_at) VALUES (?, ?, ?, ?, ?, NULL) ON CONFLICT(slug) DO NOTHING",
+      )
+      .bind(slug, url, subjectId, createdAt, modifiedAt),
+    pruneReportsStatement(env, now),
+  ]);
+  if ((inserted.meta.changes ?? 0) > 0) return true;
+  // Someone else seeded it: this login did not, and must not be counted for it.
+  await db
+    .prepare("DELETE FROM subject_reports WHERE slug = ? AND login_hash = ? AND kind = 'seed'")
+    .bind(slug, loginHash)
     .run();
-  return meta.changes > 0;
+  return false;
 }
 
 /** A report answered from the stored row: same link, or same subject. */
@@ -207,21 +279,84 @@ function knownEntry(slug: string, row: SubjectRow) {
   };
 }
 
-async function updateSubject(
+/**
+ * Whether another login reported this same new link for the slug, within the
+ * retention: the second, independent report that a link the worker could not
+ * download needs before it replaces the registry's.
+ */
+async function reportedByAnother(
   env: Env,
   slug: string,
+  url: string,
+  loginHash: string,
+  now: number,
+): Promise<boolean> {
+  const row = await env.better_intra_d1
+    .prepare(
+      "SELECT 1 AS found FROM subject_reports WHERE slug = ? AND kind = 'pending' AND url = ? AND login_hash <> ? AND reported_at >= ? LIMIT 1",
+    )
+    .bind(slug, url, loginHash, now - REPORT_RETENTION_MS)
+    .first<{ found: number }>();
+  return !!row;
+}
+
+/** Keeps this login's unconfirmed link for the slug (one per login and slug). */
+async function savePendingReport(
+  env: Env,
+  slug: string,
+  loginHash: string,
+  url: string,
+  now: number,
+): Promise<void> {
+  await env.better_intra_d1.batch([
+    reportStatement(env, slug, loginHash, "pending", url, now),
+    pruneReportsStatement(env, now),
+  ]);
+}
+
+/**
+ * Replaces the slug's link, in one transaction with its trace: the reporter,
+ * and the logins whose pending report of the same link it confirms, become
+ * 'change' rows, and every pending report of the slug goes (they were about
+ * the link that has just been replaced; kept, a stale one could later confirm
+ * a single login's report back to an old link). Only while the row still
+ * holds `fromUrl`: a concurrent report that changed it first is not
+ * overwritten, and then nothing is recorded unless it wrote this same link.
+ */
+async function applyChange(
+  env: Env,
+  slug: string,
+  loginHash: string,
+  fromUrl: string,
   url: string,
   subjectId: string | null,
   createdAt: number | null,
   modifiedAt: number | null,
   at: number,
 ): Promise<void> {
-  await env.better_intra_d1
-    .prepare(
-      "UPDATE subjects SET url = ?, subject_id = ?, created_at = ?, modified_at = ?, last_changed_at = ? WHERE slug = ?",
-    )
-    .bind(url, subjectId, createdAt, modifiedAt, at, slug)
-    .run();
+  const db = env.better_intra_d1;
+  const applied = "EXISTS (SELECT 1 FROM subjects WHERE slug = ?1 AND url = ?2)";
+  await db.batch([
+    db
+      .prepare(
+        "UPDATE subjects SET url = ?, subject_id = ?, created_at = ?, modified_at = ?, last_changed_at = ? WHERE slug = ? AND url = ?",
+      )
+      .bind(url, subjectId, createdAt, modifiedAt, at, slug, fromUrl),
+    db
+      .prepare(
+        `INSERT OR REPLACE INTO subject_reports (slug, login_hash, kind, url, reported_at) SELECT slug, login_hash, 'change', url, reported_at FROM subject_reports WHERE slug = ?1 AND kind = 'pending' AND url = ?2 AND ${applied}`,
+      )
+      .bind(slug, url),
+    db
+      .prepare(
+        `INSERT OR REPLACE INTO subject_reports (slug, login_hash, kind, url, reported_at) SELECT ?1, ?3, 'change', ?2, ?4 WHERE ${applied}`,
+      )
+      .bind(slug, url, loginHash, at),
+    db
+      .prepare(`DELETE FROM subject_reports WHERE slug = ?1 AND kind = 'pending' AND ${applied}`)
+      .bind(slug, url),
+    pruneReportsStatement(env, at),
+  ]);
 }
 
 export async function handleSubjectsReport(
@@ -277,6 +412,11 @@ export async function handleSubjectsReport(
 
     const current = await loadSubject(env, slug);
     if (!current) {
+      // Before the download: a login past its day's seeds costs one query.
+      if ((await seedsToday(env, loginParam, now)) >= MAX_SEEDS_PER_DAY) {
+        results.push({ slug, status: "unknown", reason: "seed_limit" });
+        continue;
+      }
       // Seed: read the PDF metadata once.
       const meta = await fetchPdfMetadata(url);
       if (meta === PDF_TIMED_OUT) {
@@ -284,17 +424,23 @@ export async function handleSubjectsReport(
         // link stays, so a slow CDN would take the dates from everyone for
         // good. The next reporter tries again (every build handles
         // "unknown": no date, like a failed report). A PDF that cannot be
-        // read at all still seeds with null dates, so its changes are seen.
+        // read at all still seeds with null dates, so its changes are seen:
+        // 42's CDN may refuse the worker for good, and the tracker must
+        // not stop with it. A made-up link seeded this way shows no date to
+        // anyone, and the first student whose page has another link reports
+        // it as a change, under the rules below.
         results.push({ slug, status: "unknown", reason: "pdf_unavailable" });
         continue;
       }
       const seeded = await insertSubject(
         env,
         slug,
+        loginParam,
         url,
         subjectId,
         meta?.createdAt ?? null,
         meta?.modifiedAt ?? null,
+        now,
       );
       if (!seeded) {
         const winner = await loadSubject(env, slug);
@@ -327,33 +473,56 @@ export async function handleSubjectsReport(
       continue;
     }
 
-    // New link → fetch the new PDF metadata and record the change. The change
-    // is recorded whatever the download gave: it is what every tracker user
-    // is told about, and a reporter answered anything but "changed" would
-    // show the previous change's date.
+    // New link → fetch the new PDF metadata. A change is what every tracker
+    // user is told about ("Subject updated"), so one student's word is not
+    // enough for it: the change is recorded at once only when the worker
+    // downloaded a PDF at the new link. It used to be recorded whatever the
+    // download gave, so that the tracker keeps working when 42's CDN
+    // refuses the worker; that also let anyone flip a subject with a link
+    // that does not exist. When the download fails, the link now waits as
+    // this login's pending report and replaces the registry's once a second
+    // login has reported the same one: the tracker still works without the
+    // CDN, at the pace of two students opening the project.
     const fetched = await fetchPdfMetadata(url);
     const meta = fetched === PDF_TIMED_OUT ? null : fetched;
-    await updateSubject(
+    if (!meta && !(await reportedByAnother(env, slug, url, loginParam, now))) {
+      await savePendingReport(env, slug, loginParam, url, now);
+      // The registry as it stands, which every build reads as "no change":
+      // until the link is confirmed the reporter sees the previous date, like
+      // everyone else. `pending` says the report was kept.
+      results.push({ ...knownEntry(slug, current), pending: true });
+      continue;
+    }
+    await applyChange(
       env,
       slug,
+      loginParam,
+      current.url,
       url,
       subjectId,
       meta?.createdAt ?? null,
       meta?.modifiedAt ?? null,
       now,
     );
+    // Read back: a concurrent report may have changed the row first.
+    const stored = await loadSubject(env, slug);
+    if (!stored || stored.url !== url) {
+      // To another link than this one: its answer stands.
+      results.push(knownEntry(slug, stored ?? current));
+      continue;
+    }
     results.push({
       slug,
       status: "changed",
       name: null,
-      createdAt: meta?.createdAt ?? null,
-      modifiedAt: meta?.modifiedAt ?? null,
-      lastChangedAt: now,
+      createdAt: stored.created_at,
+      modifiedAt: stored.modified_at,
+      lastChangedAt: stored.last_changed_at,
       from: {
         subjectId: current.subject_id,
         modifiedAt: current.modified_at,
       },
-      to: { subjectId, modifiedAt: meta?.modifiedAt ?? null },
+      to: { subjectId: stored.subject_id, modifiedAt: stored.modified_at },
     });
   }
 

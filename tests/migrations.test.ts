@@ -63,7 +63,10 @@ describe("migrations", () => {
       "table:sessions",
       "table:session_migrations",
       "table:kv_write_budget",
+      "table:ft_call_budget",
       "table:public_visuals",
+      "table:subject_reports",
+      "index:subject_reports_login",
     ]) {
       expect(names).toContain(name);
     }

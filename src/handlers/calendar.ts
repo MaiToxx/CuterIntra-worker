@@ -23,12 +23,24 @@ export const MAX_ICS_BYTES = 256 * 1024;
  * nothing ever deleted, so "Regenerate" and "Wipe all data" left every old
  * link serving the student's schedule. A revoked token keeps its row
  * (revoked_at set): nobody can register it again and feed their own events to
- * the calendars still subscribed to it.
+ * the calendars still subscribed to it. The newest MAX_REVOKED_LINKS of a
+ * login are kept.
  *
  * Those legacy KV keys are no longer read: the live namespace holds none
  * (checked 2026-09-25), so every link that works has a row here, and a feed
  * or a registration costs no KV read.
  */
+
+/**
+ * Revoked links kept per login. Every "Regenerate" left one more row for
+ * good, 14,400 a day at the rate limit. A tombstone is there so that a link
+ * someone learnt cannot be registered again, by anyone, to feed the calendars
+ * still subscribed to it; the newest ones are the links that may still have
+ * subscribers, so those stay and the older ones go with the next
+ * registration. One at least always stays: handleCalendarUpdate reads "this
+ * login has rows and none is live" as "sharing was stopped".
+ */
+export const MAX_REVOKED_LINKS = 20;
 
 /** What the extension generates (crypto.randomUUID()), with room to spare. */
 const NEW_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
@@ -163,17 +175,39 @@ export async function handleCalendarToken(
 
   if (await rateLimited(env, "write", loginParam)) return tooManyRes();
 
-  await db.batch([
-    // "New link invalidates the old one": the previous link stops here
+  // One transaction that gives the same result run once or twice: the
+  // extension can send the same registration from two tabs at once, both
+  // find no row above, and the second plain INSERT threw on the primary key
+  // (a 500). The token's row is read back at the end and decides the answer.
+  const results = await db.batch<{ login_hash: string; revoked_at: number | null }>([
+    // "New link invalidates the old one": the previous link stops here.
+    // Not when the token got a row since the check above: the same
+    // registration landed first (and already revoked the previous link), or
+    // the token is someone else's and this login's link must stay.
     db
       .prepare(
-        "UPDATE calendar_tokens SET revoked_at = unixepoch() WHERE login_hash = ? AND revoked_at IS NULL",
+        "UPDATE calendar_tokens SET revoked_at = unixepoch() WHERE login_hash = ?1 AND revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM calendar_tokens WHERE token = ?2)",
       )
-      .bind(loginParam),
+      .bind(loginParam, token),
     db
-      .prepare("INSERT INTO calendar_tokens (token, login_hash) VALUES (?, ?)")
+      .prepare(
+        "INSERT INTO calendar_tokens (token, login_hash) VALUES (?, ?) ON CONFLICT (token) DO NOTHING",
+      )
       .bind(token, loginParam),
+    // See MAX_REVOKED_LINKS.
+    db
+      .prepare(
+        "DELETE FROM calendar_tokens WHERE login_hash = ?1 AND revoked_at IS NOT NULL AND token NOT IN (SELECT token FROM calendar_tokens WHERE login_hash = ?1 AND revoked_at IS NOT NULL ORDER BY revoked_at DESC, rowid DESC LIMIT ?2)",
+      )
+      .bind(loginParam, MAX_REVOKED_LINKS),
+    db
+      .prepare("SELECT login_hash, revoked_at FROM calendar_tokens WHERE token = ?")
+      .bind(token),
   ]);
+  const bound = results[3]?.results?.[0];
+  if (bound?.login_hash !== loginParam || bound.revoked_at !== null) {
+    return errorRes("conflict", "Token already in use", 409);
+  }
 
   return jsonRes({ ok: true });
 }

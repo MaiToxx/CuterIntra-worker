@@ -2,16 +2,31 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import worker from "../src/index";
 import {
   BUDGET_ALL,
+  DAILY_KV_DELETES,
+  DAILY_KV_DELETES_PER_LOGIN,
+  DAILY_KV_DELETES_PER_LOGIN_WIPE,
+  DAILY_KV_DELETES_WIPE,
   DAILY_KV_WRITES,
   DAILY_KV_WRITES_PER_LOGIN,
   DAILY_KV_WRITES_SIGN_IN,
+  WIPE_KV_DELETES,
   budgetRes,
+  spendKvDeletes,
   spendKvWrite,
   utcDay,
 } from "../src/budget";
 import { resetRateLimits } from "../src/rate-limit";
+import { EXPIRED_SESSIONS_PER_PRUNE, pruneExpiredSessions } from "../src/sessions";
 import type { Env } from "../src/types";
-import { FakeD1, FakeKV, budgetCount, makeEnv } from "./helpers/fake-env";
+import {
+  FakeD1,
+  FakeKV,
+  addSession,
+  budgetCount,
+  deleteCount,
+  makeEnv,
+  tokenHash,
+} from "./helpers/fake-env";
 import { readFixture } from "./helpers/fixtures";
 
 const LOGIN = "7".repeat(64);
@@ -124,6 +139,93 @@ describe("spendKvWrite", () => {
   });
 });
 
+describe("spendKvDeletes", () => {
+  it("counts deletes under their own keys, apart from the writes", async () => {
+    const { env, d1 } = makeEnv();
+    expect(await spendKvWrite(env, LOGIN)).toBe(true);
+    expect(await spendKvDeletes(env, LOGIN, 1)).toBe(true);
+    expect(await spendKvDeletes(env, OTHER, WIPE_KV_DELETES)).toBe(true);
+    expect(budgetCount(d1, LOGIN)).toBe(1);
+    expect(budgetCount(d1, BUDGET_ALL)).toBe(1);
+    expect(deleteCount(d1, LOGIN)).toBe(1);
+    expect(deleteCount(d1, OTHER)).toBe(WIPE_KV_DELETES);
+    expect(deleteCount(d1, BUDGET_ALL)).toBe(1 + WIPE_KV_DELETES);
+  });
+
+  it("refuses a login at its cap without writing, whatever its writes, and leaves the others alone", async () => {
+    const { env, d1 } = makeEnv();
+    setCount(d1, `${LOGIN}:del`, DAILY_KV_DELETES_PER_LOGIN - 1);
+    expect(await spendKvDeletes(env, LOGIN, 1)).toBe(true);
+    const before = allRows(d1);
+    expect(await spendKvDeletes(env, LOGIN, 1)).toBe(false);
+    expect(allRows(d1)).toEqual(before);
+    expect(await spendKvDeletes(env, OTHER, 1)).toBe(true);
+    // a login out of writes can still delete
+    setCount(d1, OTHER, DAILY_KV_WRITES_PER_LOGIN);
+    expect(await spendKvDeletes(env, OTHER, 1)).toBe(true);
+    expect(String(warn.mock.calls.at(-1)?.[0])).toContain("[budget] KV delete refused");
+  });
+
+  it("spends the whole amount or nothing", async () => {
+    const { env, d1 } = makeEnv();
+    setCount(d1, `${BUDGET_ALL}:del`, DAILY_KV_DELETES - 2);
+    expect(await spendKvDeletes(env, LOGIN, WIPE_KV_DELETES)).toBe(false);
+    expect(deleteCount(d1, LOGIN)).toBe(0);
+    expect(deleteCount(d1, BUDGET_ALL)).toBe(DAILY_KV_DELETES - 2);
+    expect(await spendKvDeletes(env, LOGIN, 2)).toBe(true);
+    expect(deleteCount(d1, BUDGET_ALL)).toBe(DAILY_KV_DELETES);
+    expect(await spendKvDeletes(env, OTHER, 1)).toBe(false);
+  });
+
+  it("the first delete of a day prunes too", async () => {
+    const { env, d1 } = makeEnv();
+    setCount(d1, `${LOGIN}:del`, 5, DAY - 2);
+    setCount(d1, `${LOGIN}:del`, 6, DAY - 1);
+    expect(await spendKvDeletes(env, LOGIN, 1)).toBe(true);
+    expect(deleteCount(d1, LOGIN, DAY - 2)).toBe(0);
+    expect(deleteCount(d1, LOGIN, DAY - 1)).toBe(6);
+  });
+});
+
+describe("expired sessions", () => {
+  const YEAR = 365 * 24 * 60 * 60 * 1000;
+  const sessions = (d1: FakeD1) =>
+    d1.rows("SELECT login_hash, token_hash FROM sessions ORDER BY login_hash, token_hash");
+
+  it("go with the first write of a UTC day, whoever they belong to, and only then", async () => {
+    const { env, d1 } = makeEnv();
+    addSession(d1, OTHER, "left-42-long-ago", NOW - YEAR - 1000);
+    addSession(d1, OTHER, "still-live", NOW - YEAR + 60_000);
+    addSession(d1, LOGIN, "today", NOW);
+    expect(await spendKvWrite(env, LOGIN)).toBe(true);
+    expect(sessions(d1)).toEqual([
+      { login_hash: LOGIN, token_hash: tokenHash("today") },
+      { login_hash: OTHER, token_hash: tokenHash("still-live") },
+    ]);
+    // not on every write: the table has no index on the date
+    addSession(d1, OTHER, "expired-later", NOW - YEAR - 1000);
+    const prepared = d1.prepared.length;
+    expect(await spendKvWrite(env, LOGIN)).toBe(true);
+    expect(d1.prepared.slice(prepared).some((sql) => /DELETE FROM sessions/.test(sql))).toBe(false);
+    expect(sessions(d1)).toHaveLength(3);
+  });
+
+  it("are removed a bounded number at a time, and a failure does not fail the write", async () => {
+    const { env, d1 } = makeEnv();
+    for (let i = 0; i < EXPIRED_SESSIONS_PER_PRUNE + 5; i++) {
+      d1.raw
+        .prepare("INSERT INTO sessions (login_hash, token_hash, created_at) VALUES (?, ?, ?)")
+        .run(OTHER, `hash-${i}`, NOW - YEAR - 1000);
+    }
+    await pruneExpiredSessions(env, NOW);
+    expect(sessions(d1)).toHaveLength(5);
+
+    d1.raw.exec("DROP TABLE sessions");
+    expect(await spendKvWrite(env, LOGIN)).toBe(true);
+    expect(String(warn.mock.calls.at(-1)?.[0])).toContain("[sessions] prune of expired sessions failed");
+  });
+});
+
 describe("budgetRes", () => {
   it("is a CORS-readable JSON 503 with the seconds left until 00:00 UTC", async () => {
     const res = budgetRes(NOW);
@@ -201,7 +303,55 @@ describe("the daily budget on the routes", () => {
     expect(kv.puts).toEqual([]);
   });
 
-  it("never refuses a sign-out, an image delete or a wipe", async () => {
+  it("counts an image delete, and refuses it past the login's 30 a day without touching KV", async () => {
+    const { env, kv, d1 } = seeded();
+    kv.data.set(`img:${LOGIN}:avatar`, "x");
+    expect((await api(env, "/api/v1/private/images?slot=avatar", { method: "DELETE" })).status).toBe(204);
+    expect(deleteCount(d1, LOGIN)).toBe(1);
+    expect(deleteCount(d1, BUDGET_ALL)).toBe(1);
+
+    setCount(d1, `${LOGIN}:del`, DAILY_KV_DELETES_PER_LOGIN);
+    kv.data.set(`img:${LOGIN}:avatar`, "x");
+    kv.deletes.length = 0;
+    const res = await api(env, "/api/v1/private/images?slot=avatar", { method: "DELETE" });
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Retry-After")).toBe(String(12 * 3600));
+    expect(((await res.json()) as { error: string }).error).toBe("daily_write_budget");
+    expect(kv.deletes).toEqual([]);
+    expect(kv.data.has(`img:${LOGIN}:avatar`)).toBe(true);
+  });
+
+  it("still wipes a login at its image delete cap, and past the namespace's image cap", async () => {
+    const { env, kv, d1 } = seeded();
+    setCount(d1, `${LOGIN}:del`, DAILY_KV_DELETES_PER_LOGIN);
+    setCount(d1, `${BUDGET_ALL}:del`, DAILY_KV_DELETES);
+    kv.data.set(`img:${LOGIN}:banner`, "x");
+    expect((await api(env, "/api/v1/private/settings?all=true", { method: "DELETE" })).status).toBe(200);
+    expect(kv.data.has(LOGIN)).toBe(false);
+    expect(kv.data.has(`img:${LOGIN}:banner`)).toBe(false);
+    expect(deleteCount(d1, LOGIN)).toBe(DAILY_KV_DELETES_PER_LOGIN + WIPE_KV_DELETES);
+    expect(deleteCount(d1, BUDGET_ALL)).toBe(DAILY_KV_DELETES + WIPE_KV_DELETES);
+  });
+
+  for (const [what, key, n] of [
+    ["the namespace has no delete left", `${BUDGET_ALL}:del`, DAILY_KV_DELETES_WIPE - WIPE_KV_DELETES + 1],
+    ["one login wiped all day", `${LOGIN}:del`, DAILY_KV_DELETES_PER_LOGIN_WIPE - WIPE_KV_DELETES + 1],
+  ] as const) {
+    it(`refuses a wipe when ${what}: 503, nothing deleted, the session kept for a retry`, async () => {
+      const { env, kv, d1 } = seeded();
+      d1.raw.exec(`INSERT INTO users (hash) VALUES ('${LOGIN}')`);
+      setCount(d1, key, n);
+      const res = await api(env, "/api/v1/private/settings?all=true", { method: "DELETE" });
+      expect(res.status).toBe(503);
+      expect(((await res.json()) as { error: string }).error).toBe("daily_write_budget");
+      expect(kv.deletes).toEqual([]);
+      expect(kv.data.has(LOGIN)).toBe(true);
+      expect(d1.rows("SELECT hash FROM users")).toEqual([{ hash: LOGIN }]);
+      expect((await api(env, "/api/v1/private/settings")).status).toBe(200);
+    });
+  }
+
+  it("never refuses a sign-out, an image delete or a wipe for the writes spent", async () => {
     const { env, kv, d1 } = seeded();
     setCount(d1, LOGIN, DAILY_KV_WRITES_PER_LOGIN);
     setCount(d1, BUDGET_ALL, DAILY_KV_WRITES_SIGN_IN);

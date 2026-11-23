@@ -229,6 +229,34 @@ export async function createSession(
   return { token, first: !before?.n };
 }
 
+/** Expired rows removed per pass: keeps the daily prune one small statement. */
+export const EXPIRED_SESSIONS_PER_PRUNE = 500;
+
+/**
+ * Deletes expired sessions of any login, EXPIRED_SESSIONS_PER_PRUNE at most.
+ * A sign-in only prunes its own login's rows, so the hash of a student who
+ * never signed in again (left 42, uninstalled) stayed in the table for good,
+ * a year after its last session stopped working. Called about once a day
+ * (src/budget.ts); the table has no index on created_at, so this is one scan
+ * of it, which once a day costs nothing. Never throws: retention must not
+ * fail the request it rides on.
+ */
+export async function pruneExpiredSessions(
+  env: Env,
+  now: number = Date.now(),
+): Promise<void> {
+  try {
+    await env.better_intra_d1
+      .prepare(
+        "DELETE FROM sessions WHERE (login_hash, token_hash) IN (SELECT login_hash, token_hash FROM sessions WHERE created_at < ? LIMIT ?)",
+      )
+      .bind(now - SESSION_MAX_AGE_MS, EXPIRED_SESSIONS_PER_PRUNE)
+      .run();
+  } catch (e) {
+    console.warn(`[sessions] prune of expired sessions failed: ${e}`);
+  }
+}
+
 /** Sign-out: the caller's session only. */
 export async function deleteSession(env: Env, session: Session): Promise<void> {
   await env.better_intra_d1

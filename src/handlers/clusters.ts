@@ -1,5 +1,12 @@
 import { Env } from "../types";
-import { errorRes, FETCH_DEADLINES, fetchAllowed, readBodyCapped } from "../utils";
+import {
+  errorRes,
+  FETCH_DEADLINES,
+  fetchAllowed,
+  isReadMethod,
+  methodNotAllowedRes,
+  readBodyCapped,
+} from "../utils";
 
 /** Far above a real cluster map (a few hundred KB at most). */
 const SVG_MAX_BYTES = 5 * 1024 * 1024;
@@ -34,6 +41,7 @@ export async function handleClusterSvg(
   _env: Env,
   origin: string | null,
 ): Promise<Response> {
+  if (!isReadMethod(request)) return methodNotAllowedRes();
   const raw = new URL(request.url).searchParams.get("url");
   if (!raw) return errorRes("bad_request", "Missing url", 400);
 
@@ -44,6 +52,11 @@ export async function handleClusterSvg(
     return errorRes("bad_request", "Invalid url", 400);
   }
   if (!isAllowedClusterSvgUrl(target)) return errorRes("bad_request", "Host not allowed", 400);
+
+  // No rate limit here on purpose: a whole campus is one IP address, and the
+  // only per-IP bucket is the one sign-ins use. Thirty maps a minute is five
+  // students opening the map with a cold cache, after which the campus could
+  // not sign in. The URL is checked, the answer capped and only SVG returned.
 
   // 502s: the Intra host answered something unusable, or nothing in time,
   // nothing the client can fix, hence the generic code. A throw (reset,

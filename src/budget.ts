@@ -1,8 +1,10 @@
 import { Env } from "./types";
+import { pruneExpiredSessions } from "./sessions";
 import { errorRes } from "./utils";
 
 /**
- * Daily ceiling on KV writes, counted in D1 (migrations/0003_kv_write_budget.sql).
+ * Daily ceiling on KV writes and deletes, counted in D1
+ * (migrations/0003_kv_write_budget.sql).
  *
  * The namespace shares 1,000 writes a day on the free plan and past that
  * every put throws until 00:00 UTC, for every student: no sign-in record, no
@@ -14,9 +16,10 @@ import { errorRes } from "./utils";
  * at most two rows written per allowed KV write, none for a refusal.
  *
  * Counted: the KV writes a student can repeat (settings push, image upload,
- * the record a first sign-in creates). Not counted: deletes (a quota of their
- * own), the JWKS cache and the announcement (a few a day), and sign-out,
- * which no longer writes KV. The caps leave the rest of the 1,000 to those.
+ * the record a first sign-in creates), and, under their own keys and caps,
+ * the KV deletes (an image delete, the four of a wipe). Not counted: the JWKS
+ * cache and the announcement (a few a day), and sign-out, which no longer
+ * touches KV. The caps leave the rest of the 1,000 to those.
  */
 export const DAILY_KV_WRITES_PER_LOGIN = 200;
 export const DAILY_KV_WRITES = 900;
@@ -26,8 +29,32 @@ export const DAILY_KV_WRITES = 900;
  */
 export const DAILY_KV_WRITES_SIGN_IN = 980;
 
+/**
+ * KV deletes are a quota of their own, 1,000 a day for the namespace too, and
+ * past it "Wipe all data" fails for everyone until 00:00 UTC. They were not
+ * counted: an image delete loop at the rate limit spent them in under two
+ * hours. A student has three image slots: 30 deletes a day is far above any
+ * real use.
+ */
+export const DAILY_KV_DELETES_PER_LOGIN = 30;
+export const DAILY_KV_DELETES = 900;
+/** What one "Wipe all data" deletes: the three image slots and the record. */
+export const WIPE_KV_DELETES = 4;
+/**
+ * A wipe goes past the image deletes' caps, like a sign-in past the pushes':
+ * a student who deleted images all day must still be able to take everything
+ * off the server. Its own ceiling per login (25 wipes a day, each needing a
+ * new sign-in) is only there so that one login cannot spend the namespace's
+ * day; the namespace's is KV's own limit, past which the deletes would throw
+ * anyway.
+ */
+export const DAILY_KV_DELETES_PER_LOGIN_WIPE = 100;
+export const DAILY_KV_DELETES_WIPE = 1000;
+
 /** The row counting the whole namespace (a login hash is 64 hex). */
 export const BUDGET_ALL = "*";
+/** Suffix of the rows counting deletes: `<login hash>:del` and `*:del`. */
+export const DELETES = ":del";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -36,79 +63,137 @@ export const utcDay = (now: number): number => Math.floor(now / DAY_MS);
 
 /**
  * One statement for both rows, so a refusal writes nothing: the source rows
- * (the login and '*') are only produced while both counts are under their
- * caps, and SQLite evaluates those reads before the first insert (the SELECT
- * reads the table being written, so its result is computed first). Past a
- * cap the upsert has no row to write and RETURNING answers none.
+ * (?2, the login's, and ?3, the namespace's) are only produced while both
+ * counts plus the amount spent (?4) stay within their caps (?5, ?6), and
+ * SQLite evaluates those reads before the first insert (the SELECT reads the
+ * table being written, so its result is computed first). Past a cap the
+ * upsert has no row to write and RETURNING answers none.
  */
 const SPEND_SQL = `INSERT INTO kv_write_budget (day, login_hash, n)
-SELECT ?1, who, 1 FROM (SELECT ?2 AS who UNION ALL SELECT '${BUDGET_ALL}')
-WHERE COALESCE((SELECT n FROM kv_write_budget WHERE day = ?1 AND login_hash = ?2), 0) < ?3
-  AND COALESCE((SELECT n FROM kv_write_budget WHERE day = ?1 AND login_hash = '${BUDGET_ALL}'), 0) < ?4
-ON CONFLICT (day, login_hash) DO UPDATE SET n = n + 1
+SELECT ?1, who, ?4 FROM (SELECT ?2 AS who UNION ALL SELECT ?3)
+WHERE COALESCE((SELECT n FROM kv_write_budget WHERE day = ?1 AND login_hash = ?2), 0) + ?4 <= ?5
+  AND COALESCE((SELECT n FROM kv_write_budget WHERE day = ?1 AND login_hash = ?3), 0) + ?4 <= ?6
+ON CONFLICT (day, login_hash) DO UPDATE SET n = n + excluded.n
 RETURNING login_hash, n`;
 
 export interface SpendOptions {
-  /** Cap of the namespace row: DAILY_KV_WRITES unless said otherwise. */
+  /** Cap of the login's row: the default of what is spent unless said otherwise. */
+  loginCap?: number;
+  /** Cap of the namespace row: the default of what is spent unless said otherwise. */
   globalCap?: number;
   now?: number;
 }
 
+interface Spend {
+  /** "write" or "delete", for the logs. */
+  what: string;
+  loginHash: string;
+  /** "" for the writes, DELETES for the deletes. */
+  suffix: string;
+  amount: number;
+  loginCap: number;
+  globalCap: number;
+  now: number;
+}
+
 /**
- * Spends one KV write of `loginHash` for today, before the put. False when
- * the login or the namespace is at its cap: the caller must not write. If D1
- * fails the write is allowed (and logged): the budget protects KV, it must
- * not take the writes down with it.
+ * Spends `amount` units of the login's day and of the namespace's. False
+ * when either would go past its cap: nothing is counted and the caller must
+ * not touch KV. If D1 fails the operation is allowed (and logged): the
+ * budget protects KV, it must not take the writes down with it.
  */
-export async function spendKvWrite(
-  env: Env,
-  loginHash: string,
-  opts: SpendOptions = {},
-): Promise<boolean> {
-  const now = opts.now ?? Date.now();
-  const day = utcDay(now);
+async function spend(env: Env, s: Spend): Promise<boolean> {
+  const day = utcDay(s.now);
   const db = env.better_intra_d1;
+  const who = s.loginHash + s.suffix;
+  const all = BUDGET_ALL + s.suffix;
   let rows: { login_hash: string; n: number }[];
   try {
     ({ results: rows } = await db
       .prepare(SPEND_SQL)
-      .bind(day, loginHash, DAILY_KV_WRITES_PER_LOGIN, opts.globalCap ?? DAILY_KV_WRITES)
+      .bind(day, who, all, s.amount, s.loginCap, s.globalCap)
       .all<{ login_hash: string; n: number }>());
   } catch (e) {
-    console.warn(`[budget] count failed, write allowed: ${e}`);
+    console.warn(`[budget] count failed, ${s.what} allowed: ${e}`);
     return true;
   }
   if (rows.length === 0) {
-    await logRefusal(env, day, loginHash);
+    await logRefusal(env, day, s, who, all);
     return false;
   }
-  // The first write of a UTC day prunes: yesterday stays, to tell who spent
-  // the budget after an incident (SELECT * FROM kv_write_budget ORDER BY n DESC).
-  if (rows.some((r) => r.login_hash === BUDGET_ALL && r.n === 1)) {
+  // The first write (or delete) of a UTC day prunes: yesterday stays, to
+  // tell who spent the budget after an incident (SELECT * FROM
+  // kv_write_budget ORDER BY n DESC).
+  if (rows.some((r) => r.login_hash === all && r.n === s.amount)) {
     try {
       await db.prepare("DELETE FROM kv_write_budget WHERE day < ?").bind(day - 1).run();
     } catch (e) {
       console.warn(`[budget] prune failed: ${e}`);
     }
+    // Expired sessions go here too: this is the one place that runs about
+    // once a day whoever signs in, and a session row was only ever removed
+    // by its own login's next sign-in, which a student who left never makes.
+    await pruneExpiredSessions(env, s.now);
   }
   return true;
+}
+
+/**
+ * Spends one KV write of `loginHash` for today, before the put. False when
+ * the login or the namespace is at its cap: the caller must not write.
+ */
+export function spendKvWrite(
+  env: Env,
+  loginHash: string,
+  opts: SpendOptions = {},
+): Promise<boolean> {
+  return spend(env, {
+    what: "write",
+    loginHash,
+    suffix: "",
+    amount: 1,
+    loginCap: opts.loginCap ?? DAILY_KV_WRITES_PER_LOGIN,
+    globalCap: opts.globalCap ?? DAILY_KV_WRITES,
+    now: opts.now ?? Date.now(),
+  });
+}
+
+/**
+ * Spends `amount` KV deletes of `loginHash` for today, before they are made,
+ * all of them or none. False at a cap: the caller must not delete.
+ */
+export function spendKvDeletes(
+  env: Env,
+  loginHash: string,
+  amount: number,
+  opts: SpendOptions = {},
+): Promise<boolean> {
+  return spend(env, {
+    what: "delete",
+    loginHash,
+    suffix: DELETES,
+    amount,
+    loginCap: opts.loginCap ?? DAILY_KV_DELETES_PER_LOGIN,
+    globalCap: opts.globalCap ?? DAILY_KV_DELETES,
+    now: opts.now ?? Date.now(),
+  });
 }
 
 /**
  * Names the login (its hash, shortened) and both counts in Workers Logs:
  * the rate limits made abuse slow but not attributable.
  */
-async function logRefusal(env: Env, day: number, loginHash: string): Promise<void> {
+async function logRefusal(env: Env, day: number, s: Spend, who: string, all: string): Promise<void> {
   let counts = "?";
   try {
     const { results } = await env.better_intra_d1
       .prepare("SELECT login_hash, n FROM kv_write_budget WHERE day = ? AND login_hash IN (?, ?)")
-      .bind(day, loginHash, BUDGET_ALL)
+      .bind(day, who, all)
       .all<{ login_hash: string; n: number }>();
-    const of = (who: string) => results.find((r) => r.login_hash === who)?.n ?? 0;
-    counts = `login ${of(loginHash)}/${DAILY_KV_WRITES_PER_LOGIN}, all ${of(BUDGET_ALL)}`;
+    const of = (key: string) => results.find((r) => r.login_hash === key)?.n ?? 0;
+    counts = `login ${of(who)}/${s.loginCap}, all ${of(all)}`;
   } catch {}
-  console.warn(`[budget] KV write refused for ${loginHash.slice(0, 12)}: ${counts}`);
+  console.warn(`[budget] KV ${s.what} refused for ${s.loginHash.slice(0, 12)}: ${counts}`);
 }
 
 /**

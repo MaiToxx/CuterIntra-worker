@@ -141,6 +141,11 @@ export function budgetCount(d1: FakeD1, login: string, day?: number): number {
   return Number(row?.n ?? 0);
 }
 
+/** The login's daily KV delete count (src/budget.ts), 0 without a row. */
+export function deleteCount(d1: FakeD1, login: string, day?: number): number {
+  return budgetCount(d1, `${login}:del`, day);
+}
+
 /** SHA-256 hex of a session token, as the sessions table keys it. */
 export function tokenHash(token: string): string {
   return createHash("sha256").update(token).digest("hex");
@@ -175,6 +180,9 @@ export class FakeKV {
   readonly putErrors: Error[] = [];
   /** Every put() call, refused ones included. */
   putAttempts = 0;
+  /** When set, delete() throws this for the keys deleteFailsFor accepts. */
+  deleteError: Error | null = null;
+  deleteFailsFor: (key: string) => boolean = () => true;
 
   constructor(seed: Record<string, unknown> = {}) {
     for (const [k, v] of Object.entries(seed)) {
@@ -223,6 +231,7 @@ export class FakeKV {
   }
 
   async delete(key: string): Promise<void> {
+    if (this.deleteError && this.deleteFailsFor(key)) throw this.deleteError;
     this.deletes.push(key);
     this.data.delete(key);
     this.meta.delete(key);

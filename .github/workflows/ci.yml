@@ -1,0 +1,36 @@
+# The checks `npm run deploy` runs before going live, on every push and pull
+# request: until now they only ran on the machine that deployed, so a commit
+# could sit on main with failing tests. Nothing here deploys, and no secret is
+# used: the tests run on an in-memory KV and a SQLite-backed D1.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# Read the repository, nothing else: the workflow token can write nothing.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Actions are pinned by commit: a tag can be moved to other code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # The major the worker is developed and deployed with; the tests
+          # need node:sqlite (tests/helpers/fake-env.ts).
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck

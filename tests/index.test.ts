@@ -437,6 +437,7 @@ describe("removed routes", () => {
     [`/api/v1/private/profile-stats?login=${LOGIN}&target=x`, { headers: auth }],
     [`/api/v1/private/evaluations?login=${LOGIN}`, { headers: auth }],
     [`/api/v1/private/coalitions?login=${LOGIN}`, { headers: auth }],
+    [`/api/v1/private/blackhole?login=${LOGIN}`, { headers: auth }],
     [`/api/v1/private/events/attendees?login=${LOGIN}&event=1`, { headers: auth }],
     [`/api/v1/private/outstanding?login=${LOGIN}`, { headers: auth }],
     [`/api/v1/private/proxy?login=${LOGIN}&path=/v2/me`, { headers: auth }],
@@ -630,6 +631,7 @@ describe("Cache-Control of the private answers", () => {
       [`/api/v1/private/logtime/history?login=${LOGIN}&user=someone`, { headers: auth }],
       [`/api/v1/private/evaluations?login=${LOGIN}&user=someone&part=stats`, { headers: auth }],
       [`/api/v1/private/coalitions?login=${LOGIN}&user=someone`, { headers: auth }],
+      [`/api/v1/private/blackhole?login=${LOGIN}&user=someone`, { headers: auth }],
       [`/api/v1/private/events/attendees?login=${LOGIN}&user=someone&event=1`, { headers: auth }],
       [`/api/v1/private/nowhere?login=${LOGIN}`, { headers: auth }],
     ];

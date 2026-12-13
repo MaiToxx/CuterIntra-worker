@@ -103,7 +103,7 @@ describe("GET /api/v1/private/evaluations", () => {
   it("is announced by /features", async () => {
     const { env } = signedIn();
     const res = await worker.fetch(new Request("https://w.test/api/v1/public/features"), env as never);
-    expect(await res.json()).toEqual({ features: { logtimeHistory: true, evaluations: true, correctionPoints: true, coalitions: true, eventAttendees: true } });
+    expect(await res.json()).toEqual({ features: { logtimeHistory: true, evaluations: true, correctionPoints: true, coalitions: true, eventAttendees: true, blackhole: true } });
   });
 
   it("answers stats and outstanding counts from as_corrector and as_corrected", async () => {

@@ -29,9 +29,9 @@ import { safeImageUrl } from "./coalitions";
  *   hourly cap on calls to 42. An unknown event and an event that is over are
  *   remembered like a list, so asking again costs 42 nothing.
  *
- * Builds 1.22.0 and 1.22.1 of the extension do not send `user`: until
- * USER_REQUIRED_FROM a request without it is answered without the campus
- * check, after that date it is refused (400).
+ * A request without `user` is refused (400): builds 1.22.0 and 1.22.1 of the
+ * extension, which did not send it, were answered without the campus check
+ * until 2026-12-07.
  *
  * Cost: one request per 100 registered, per event, per ten minutes, plus one
  * per login every six hours for its campuses.
@@ -53,8 +53,6 @@ type Listing = { attendees: Attendee[]; more: boolean };
 /** What is remembered for an event: its list and campuses, or why there is none. */
 type Entry = { listing: Listing; campusIds: number[] } | "over" | "unknown";
 
-/** Requests without `user` (extension 1.22.0 and 1.22.1) are refused from this date. */
-export const USER_REQUIRED_FROM = Date.parse("2026-12-07T00:00:00Z");
 const CAMPUS_CACHE_MS = 6 * 60 * 60_000;
 const CAMPUS_CACHE_MAX = 500;
 
@@ -184,13 +182,10 @@ export async function handleEventAttendees(
 
   // Your own login, so that the event can be checked against your campuses.
   const user = (params.get("user") ?? "").trim().toLowerCase();
-  if (user) {
-    if (!/^[a-z0-9][a-z0-9_.-]{1,63}$/.test(user)) return errorRes("bad_request", "Invalid user", 400);
-    if ((await hashLogin(user)) !== loginParam) {
-      return errorRes("unauthorized", "user must be your own login", 403);
-    }
-  } else if (Date.now() >= USER_REQUIRED_FROM) {
-    return errorRes("bad_request", "user is required", 400);
+  if (!user) return errorRes("bad_request", "user is required", 400);
+  if (!/^[a-z0-9][a-z0-9_.-]{1,63}$/.test(user)) return errorRes("bad_request", "Invalid user", 400);
+  if ((await hashLogin(user)) !== loginParam) {
+    return errorRes("unauthorized", "user must be your own login", 403);
   }
 
   let entry = cache.get(event);
@@ -209,7 +204,7 @@ export async function handleEventAttendees(
 
   const { listing, campusIds } = entry.value;
   // A list that names somebody is only for a student of one of the event's campuses.
-  if (user && listing.attendees.length > 0) {
+  if (listing.attendees.length > 0) {
     const mine = await campusesOf(env, loginParam, user);
     if (mine instanceof Response) return mine;
     if (!campusIds.some((id) => mine.includes(id))) {

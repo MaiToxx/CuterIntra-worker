@@ -140,7 +140,7 @@ describe("a route at the cap", () => {
     addSession(d1, LOGIN, SESSION);
     fill(d1, FT_ALL, HOURLY_FT_CALLS, utcHour(Date.now()));
     const res = await worker.fetch(
-      new Request(`https://w.test/api/v1/private/events/attendees?login=${LOGIN}&event=45935`, {
+      new Request(`https://w.test/api/v1/private/events/attendees?login=${LOGIN}&user=alepayen&event=45935`, {
         headers: { Authorization: `Bearer ${SESSION}` },
       }),
       env as never,

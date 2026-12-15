@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import worker from "../src/index";
 import { resetFtApi } from "../src/ft-api";
-import { parseAttendee, resetEventAttendeesCache, USER_REQUIRED_FROM } from "../src/handlers/event-attendees";
+import { parseAttendee, resetEventAttendeesCache } from "../src/handlers/event-attendees";
 import { HOURLY_EVENTS_PER_LOGIN, utcHour } from "../src/ft-budget";
 import { resetRateLimits } from "../src/rate-limit";
 import { addSession, makeEnv, tokenHash } from "./helpers/fake-env";
@@ -24,11 +24,17 @@ function signedIn(vars = APP) {
   addSession(made.d1, LOGIN, SESSION);
   return made;
 }
-const attendees = (env: unknown, event = "45935", headers: Record<string, string> = auth) =>
+const attendees = (env: unknown, event = "45935", headers: Record<string, string> = auth, user = "alepayen") =>
   worker.fetch(
-    new Request(`https://w.test/api/v1/private/events/attendees?login=${LOGIN}&event=${event}`, { headers }),
+    new Request(
+      `https://w.test/api/v1/private/events/attendees?login=${LOGIN}${user ? `&user=${user}` : ""}&event=${event}`,
+      { headers },
+    ),
     env as never,
   );
+/** The campuses of the student asking, as 42 sends them. */
+const campusUsers = (...campusIds: number[]) =>
+  json(campusIds.map((campus_id, i) => ({ id: i, campus_id, is_primary: i === 0 })));
 
 /** One registration as 42 sends it, private fields included. */
 const row = (login: string, endsInMs = DAY, extra: Record<string, unknown> = {}) => ({
@@ -56,9 +62,6 @@ const row = (login: string, endsInMs = DAY, extra: Record<string, unknown> = {})
 
 let fetchMock: ReturnType<typeof vi.fn>;
 beforeEach(() => {
-  // A date before USER_REQUIRED_FROM, moving with the real clock: the requests
-  // without `user` below are what builds 1.22.0 and 1.22.1 send.
-  vi.useFakeTimers({ now: Date.parse("2026-11-23T10:00:00Z"), toFake: ["Date"], shouldAdvanceTime: true });
   resetFtApi();
   resetEventAttendeesCache();
   resetRateLimits();
@@ -67,7 +70,6 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllGlobals();
-  vi.useRealTimers();
 });
 
 describe("parseAttendee", () => {
@@ -104,7 +106,10 @@ describe("GET /api/v1/private/events/attendees", () => {
   });
 
   it("answers who is registered, by login, without any private field", async () => {
-    fetchMock.mockResolvedValueOnce(tokenRes()).mockResolvedValueOnce(json([row("zoe"), row("bob")]));
+    fetchMock
+      .mockResolvedValueOnce(tokenRes())
+      .mockResolvedValueOnce(json([row("zoe"), row("bob")]))
+      .mockResolvedValueOnce(campusUsers(48));
     const { env } = signedIn();
     const res = await attendees(env);
     expect(res.status).toBe(200);
@@ -123,9 +128,9 @@ describe("GET /api/v1/private/events/attendees", () => {
       "https://api.intra.42.fr/v2/events/45935/events_users?page[size]=100&page[number]=1",
     );
 
-    // kept ten minutes in memory: a second student opening the event costs 42 nothing
+    // kept ten minutes in memory: opening the event again costs 42 nothing
     await attendees(env);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("reads the next pages of a large event, three at most", async () => {
@@ -134,12 +139,13 @@ describe("GET /api/v1/private/events/attendees", () => {
       .mockResolvedValueOnce(tokenRes())
       .mockResolvedValueOnce(json(page("a")))
       .mockResolvedValueOnce(json(page("b")))
-      .mockResolvedValueOnce(json(page("c")));
+      .mockResolvedValueOnce(json(page("c")))
+      .mockResolvedValueOnce(campusUsers(48));
     const { env } = signedIn();
     const body = (await (await attendees(env)).json()) as { attendees: unknown[]; more: boolean };
     expect(body.attendees).toHaveLength(300);
     expect(body.more).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
     expect(fetchMock.mock.calls[3][0]).toContain("page[number]=3");
   });
 
@@ -160,7 +166,10 @@ describe("GET /api/v1/private/events/attendees", () => {
   });
 
   it("an event that ended this morning is still readable", async () => {
-    fetchMock.mockResolvedValueOnce(tokenRes()).mockResolvedValueOnce(json([row("bob", -3 * 60 * 60_000)]));
+    fetchMock
+      .mockResolvedValueOnce(tokenRes())
+      .mockResolvedValueOnce(json([row("bob", -3 * 60 * 60_000)]))
+      .mockResolvedValueOnce(campusUsers(48));
     const { env } = signedIn();
     expect((await attendees(env)).status).toBe(200);
   });
@@ -184,15 +193,7 @@ describe("GET /api/v1/private/events/attendees", () => {
 });
 
 describe("an event of your own campus only", () => {
-  const campusUsers = (...campusIds: number[]) =>
-    json(campusIds.map((campus_id, i) => ({ id: i, campus_id, is_primary: i === 0 })));
-  const mine = (env: unknown, event = "45935", user = "alepayen") =>
-    worker.fetch(
-      new Request(`https://w.test/api/v1/private/events/attendees?login=${LOGIN}&user=${user}&event=${event}`, {
-        headers: auth,
-      }),
-      env as never,
-    );
+  const mine = (env: unknown, event = "45935", user = "alepayen") => attendees(env, event, auth, user);
 
   it("answers the list when the event is on one of your campuses, your campuses read once", async () => {
     fetchMock
@@ -243,14 +244,10 @@ describe("an event of your own campus only", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("without user: answered until USER_REQUIRED_FROM, refused after", async () => {
-    vi.useFakeTimers({ now: USER_REQUIRED_FROM - 60_000, toFake: ["Date"] });
-    fetchMock.mockResolvedValueOnce(tokenRes()).mockResolvedValueOnce(json([row("bob")]));
+  it("refuses a request without user (extension 1.22.0 and 1.22.1), before calling 42", async () => {
     const { env } = signedIn();
-    expect((await attendees(env)).status).toBe(200);
-    vi.setSystemTime(USER_REQUIRED_FROM);
-    expect((await attendees(env)).status).toBe(400);
-    vi.useRealTimers();
+    expect((await attendees(env, "45935", auth, "")).status).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

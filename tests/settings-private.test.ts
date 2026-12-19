@@ -368,6 +368,31 @@ describe("DELETE", () => {
     expect(sessionHashes(d1)).toEqual([]);
   });
 
+  it("all=true leaves nothing behind when a push that was already running lands during the wipe", async () => {
+    // A push authenticated before the wipe may write its public row and its
+    // record after the wipe's first deletes of them: the student was told
+    // "All cloud data deleted" and the look and settings were back (2026-12-19
+    // audit). The sessions go before the last pass, so nothing can follow it.
+    const { env, kv, d1 } = setup({ A: 1 });
+    const del = kv.delete.bind(kv);
+    let landed = false;
+    kv.delete = async (key: string) => {
+      await del(key);
+      if (key === LOGIN && !landed) {
+        landed = true;
+        d1.raw
+          .prepare("INSERT OR REPLACE INTO public_visuals (hash, settings, updated_at) VALUES (?, '{}', 1)")
+          .run(LOGIN);
+        kv.data.set(LOGIN, JSON.stringify({ settings: { A: 2 }, settingsRev: 5 }));
+      }
+    };
+    const res = await call(env, { method: "DELETE", query: "&all=true" });
+    expect(res.status).toBe(200);
+    expect(kv.data.has(LOGIN)).toBe(false);
+    expect(d1.rows("SELECT hash FROM public_visuals")).toEqual([]);
+    expect(sessionHashes(d1)).toEqual([]);
+  });
+
   it("all=true keeps the record when a D1 step fails, so the wipe can be retried", async () => {
     const { env, kv, d1 } = setup({ A: 1 });
     d1.raw.exec("DROP TABLE users");

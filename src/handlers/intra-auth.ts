@@ -14,7 +14,7 @@
  *   -> { "token": "<session token>", "login": "<intra login>" }
  */
 import { Env, UserData } from "../types";
-import { DAILY_KV_WRITES_SIGN_IN, spendKvWrite } from "../budget";
+import { budgetRes, DAILY_KV_WRITES_SIGN_IN, spendD1Write, spendKvWrite } from "../budget";
 import { clientKey, rateLimited, tooManyRes } from "../rate-limit";
 import { createSession } from "../sessions";
 import {
@@ -230,17 +230,51 @@ let lastJwksFetchAt = 0;
  */
 let fetchedJwks: { keys: Jwk[]; at: number } | null = null;
 
+/**
+ * The key set KV held when this isolate last read it. A forged token of a
+ * known key is then refused without a KV read and without spending the
+ * per-IP limiter (see handleIntraAuth); KV serves a copy up to 60 s old
+ * anyway, so a minute of memory shows no staler a set.
+ */
+let kvJwks: { keys: Jwk[]; at: number } | null = null;
+const KV_JWKS_MEMO_MS = 60 * 1000;
+/** Whether KV is known to hold the key set `fetchedJwks` has (a put of it succeeded). */
+let fetchedJwksStored = false;
+
 /** Test hook: forget the last fetch so a refresh is allowed again. */
 export function resetJwksRefreshThrottle(): void {
   lastJwksFetchAt = 0;
   fetchedJwks = null;
+  kvJwks = null;
+  fetchedJwksStored = false;
 }
+
+/** Whether `set` holds the key a token names (any key for a token without a kid). */
+const knowsKid = (set: Jwk[] | null, kid: string | undefined): set is Jwk[] =>
+  !!set && (kid === undefined ? set.length > 0 : set.some((k) => k.kid === kid));
 
 interface KeySets {
   /** Keys to verify the token with. */
   keys: Jwk[];
   /** What KV holds, to tell whether `keys` is worth storing. */
   stored: Jwk[] | null;
+}
+
+/**
+ * A key set this isolate already holds that knows `kid`: verifying with it
+ * needs no KV read and no fetch, so no per-IP charge either. Null when a
+ * lookup is needed. A set this isolate fetched is still stored by the first
+ * token that verifies with it (`stored` says what KV holds as far as this
+ * isolate knows), and by no other.
+ */
+function memoryKeySets(kid: string | undefined, now: number): KeySets | null {
+  if (kvJwks && now - kvJwks.at < KV_JWKS_MEMO_MS && knowsKid(kvJwks.keys, kid)) {
+    return { keys: kvJwks.keys, stored: kvJwks.keys };
+  }
+  if (fetchedJwks && now - fetchedJwks.at <= JWKS_TTL_S * 1000 && knowsKid(fetchedJwks.keys, kid)) {
+    return { keys: fetchedJwks.keys, stored: fetchedJwksStored ? fetchedJwks.keys : (kvJwks?.keys ?? null) };
+  }
+  return null;
 }
 
 /**
@@ -253,11 +287,11 @@ interface KeySets {
 async function getJwksForToken(env: Env, kid: string | undefined, now: number): Promise<KeySets> {
   const raw = await env.BETTER_INTRA_KV.get(JWKS_CACHE_KEY, { type: "json" });
   const stored = Array.isArray(raw) && raw.length > 0 ? (raw as Jwk[]) : null;
+  kvJwks = stored ? { keys: stored, at: now } : null;
   if (fetchedJwks && now - fetchedJwks.at > JWKS_TTL_S * 1000) fetchedJwks = null;
   const memory = fetchedJwks?.keys ?? null;
 
-  const knows = (set: Jwk[] | null): set is Jwk[] =>
-    !!set && (kid === undefined ? set.length > 0 : set.some((k) => k.kid === kid));
+  const knows = (set: Jwk[] | null): set is Jwk[] => knowsKid(set, kid);
   if (knows(stored)) return { keys: stored, stored };
   if (knows(memory)) return { keys: memory, stored };
   if (now - lastJwksFetchAt < JWKS_REFRESH_MIN_INTERVAL_MS) {
@@ -270,6 +304,7 @@ async function getJwksForToken(env: Env, kid: string | undefined, now: number): 
   lastJwksFetchAt = now;
   const keys = await fetchJwks();
   fetchedJwks = { keys, at: now };
+  fetchedJwksStored = false;
   return { keys, stored };
 }
 
@@ -278,11 +313,16 @@ async function getJwksForToken(env: Env, kid: string | undefined, now: number): 
  * hold it. Best effort: a failed cache write must not fail the sign-in.
  */
 async function storeJwks(env: Env, sets: KeySets): Promise<void> {
-  if (sets.stored && JSON.stringify(sets.stored) === JSON.stringify(sets.keys)) return;
+  if (sets.stored && JSON.stringify(sets.stored) === JSON.stringify(sets.keys)) {
+    if (fetchedJwks && sets.keys === fetchedJwks.keys) fetchedJwksStored = true;
+    return;
+  }
   try {
     await env.BETTER_INTRA_KV.put(JWKS_CACHE_KEY, JSON.stringify(sets.keys), {
       expirationTtl: JWKS_TTL_S,
     });
+    kvJwks = { keys: sets.keys, at: Date.now() };
+    if (fetchedJwks && sets.keys === fetchedJwks.keys) fetchedJwksStored = true;
   } catch (e) {
     console.warn(`[intra-auth] JWKS cache write failed: ${e}`);
   }
@@ -318,32 +358,42 @@ export async function handleIntraAuth(
   if (!decoded || !checkClaims(decoded, now)) {
     return invalidTokenRes();
   }
-  // Per IP, before any JWKS work: well-formed garbage must not turn into a
-  // stream of key lookups (see src/rate-limit.ts for the limits).
-  if (await rateLimited(env, "anon", clientKey(request.headers.get("CF-Connecting-IP")))) {
-    return tooManyRes();
+  // Per IP (see src/rate-limit.ts for the limits). What it protects is the
+  // key lookup (a KV read, maybe a fetch of auth.42.fr), so it is spent
+  // before one, and only then: a token whose key this isolate already holds
+  // is checked in memory, and the limiter is spent only when that check
+  // fails. A campus is one address, and thirty forged tokens (an issuer and
+  // an expiry are all that checkClaims needs) used to spend the bucket so
+  // that a genuine sign-in from the same address got 429 (2026-12-19 audit).
+  const ip = clientKey(request.headers.get("CF-Connecting-IP"));
+  let charged = false;
+  let sets = memoryKeySets(decoded.header.kid, now);
+  if (!sets) {
+    if (await rateLimited(env, "anon", ip)) return tooManyRes();
+    charged = true;
+    try {
+      sets = await getJwksForToken(env, decoded.header.kid, now);
+    } catch (e) {
+      console.warn(`[intra-auth] JWKS fetch failed: ${e}`);
+      // 503 is what every extension build reads as "42's key server did not
+      // answer"; the code is the generic one, nothing the client can act on.
+      return errorRes("server_error", "Intra key server unreachable, retry in a minute", 503);
+    }
   }
-
-  let sets: KeySets;
-  try {
-    sets = await getJwksForToken(env, decoded.header.kid, now);
-  } catch (e) {
-    console.warn(`[intra-auth] JWKS fetch failed: ${e}`);
-    // 503 is what every extension build reads as "42's key server did not
-    // answer"; the code is the generic one, nothing the client can act on.
-    return errorRes("server_error", "Intra key server unreachable, retry in a minute", 503);
-  }
+  /** A token that does not open a session: charged here unless it was charged above. */
+  const refuse = async (): Promise<Response> =>
+    !charged && (await rateLimited(env, "anon", ip)) ? tooManyRes() : invalidTokenRes();
   const verified = await verifyIntraJwt(token, sets.keys, now);
   // Nothing is written before this point: a forged or invalid token never
   // costs a KV write.
-  if (!verified) return invalidTokenRes();
+  if (!verified) return refuse();
   // Checked on a verified token, so that the log line below only ever names
   // a client 42 really issued a token to (a rename shows up in Workers Logs),
   // never whatever a forger wrote. The id alone: never the token or login.
   if (!azpAllowed(decoded.payload.azp, env.JWT_ALLOWED_AZP)) {
     const client = JSON.stringify(String(decoded.payload.azp ?? "none").slice(0, 64));
     console.warn(`[intra-auth] token refused: client ${client} is not in JWT_ALLOWED_AZP`);
-    return invalidTokenRes();
+    return refuse();
   }
 
   const rawLogin = verified.login;
@@ -363,6 +413,9 @@ export async function handleIntraAuth(
   });
   // D1 first: if it fails, no KV write was spent on a sign-in that answers
   // 500. A token whose record then fails to be created is never handed out.
+  // A D1-only write, counted in the day's budget (src/budget.ts): a replayed
+  // sign-in at the rate limit wrote a session row 14,400 times a day.
+  if (!(await spendD1Write(env, hashedLogin))) return budgetRes();
   const session = await createSession(env, hashedLogin, existing);
   // Only with the login's first live session (a first sign-in, or one after
   // a wipe). A location caches a miss too: next to a live session, "no

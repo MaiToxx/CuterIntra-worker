@@ -18,7 +18,7 @@ import {
   SESSION_MAX_AGE_MS,
 } from "../src/sessions";
 import { FETCH_DEADLINES, hashLogin, KV_RETRY } from "../src/utils";
-import { BUDGET_ALL, DAILY_KV_WRITES_SIGN_IN, utcDay } from "../src/budget";
+import { BUDGET_ALL, DAILY_D1_WRITES_PER_LOGIN, DAILY_KV_WRITES_SIGN_IN, utcDay } from "../src/budget";
 import { FakeD1, FakeRateLimit, addSession, hangingFetch, stalledBody, tokenHash } from "./helpers/fake-env";
 
 // Node 20+ exposes WebCrypto globally, like the Workers runtime does.
@@ -401,6 +401,44 @@ describe("handleIntraAuth rate limits", () => {
     expect(getSpy.mock.calls.length).toBe(reads);
     // a different address still gets through to the verification
     expect((await handleIntraAuth(fromIp(forged, "10.0.0.2"), env)).status).toBe(401);
+  });
+
+  it("does not let forged tokens of a known key lock a genuine sign-in out of the same address", async () => {
+    // A campus is one address: 30 forged tokens carrying a well-formed issuer
+    // and expiry used to spend the bucket, and then every student behind it
+    // got 429 (2026-12-19 audit). A token that verifies is not charged.
+    const { env } = makeEnv({ INTRA_JWKS_CACHE: jwks });
+    const { priv: attackerKey } = await makeKey("x");
+    const forged = await sign(validPayload(), attackerKey, "k1");
+    for (let i = 0; i < LIMITS.anon.limit; i++) {
+      expect((await handleIntraAuth(fromIp(forged, "10.0.0.1"), env)).status).toBe(401);
+    }
+    const genuine = await sign(validPayload(), privateKey);
+    expect((await handleIntraAuth(fromIp(genuine, "10.0.0.1"), env)).status).toBe(200);
+    // the flood itself is still refused, and a verified token never spent it
+    expect((await handleIntraAuth(fromIp(forged, "10.0.0.1"), env)).status).toBe(429);
+  });
+
+  it("reads the key set from KV once per isolate for forged tokens of a known key", async () => {
+    const { env } = makeEnv({ INTRA_JWKS_CACHE: jwks });
+    const getSpy = vi.spyOn(env.BETTER_INTRA_KV, "get");
+    const { priv: attackerKey } = await makeKey("x");
+    const forged = await sign(validPayload(), attackerKey, "k1");
+    for (let i = 0; i < 5; i++) await handleIntraAuth(fromIp(forged, "10.0.0.1"), env);
+    // one KV read of the key set for the first, none for the rest
+    expect(getSpy.mock.calls.filter(([key]) => (key as unknown) === "INTRA_JWKS_CACHE")).toHaveLength(1);
+  });
+
+  it("refuses a sign-in past the day's D1 write budget with 503 daily_write_budget and opens no session", async () => {
+    const { env, d1 } = makeEnv({ INTRA_JWKS_CACHE: jwks });
+    const hash = await hashLogin("alepayen");
+    d1.raw
+      .prepare("INSERT INTO kv_write_budget (day, login_hash, n) VALUES (?, ?, ?)")
+      .run(utcDay(now), `${hash}:d1`, DAILY_D1_WRITES_PER_LOGIN);
+    const res = await handleIntraAuth(authRequest(await sign(validPayload(), privateKey)), env);
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toBe("daily_write_budget");
+    expect(d1.raw.prepare("SELECT COUNT(*) AS n FROM sessions").get()).toEqual({ n: 0 });
   });
 
   it("counts the addresses of one IPv6 /64 as one client", async () => {

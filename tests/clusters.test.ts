@@ -151,6 +151,50 @@ describe("handleClusterSvg", () => {
     expect((await call(MAP_URL)).status).toBe(200);
   });
 
+  it("recognises an SVG after a BOM, an XML declaration, comments and a doctype", async () => {
+    const prologs = [
+      "\ufeff" + SVG,
+      `  \n<?xml version="1.0" encoding="UTF-8"?>\n<!-- a --><!-- b -->\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x.dtd">\n<SVG xmlns="http://www.w3.org/2000/svg"/>`,
+      `<!-- only a comment first -->\n<svg>`,
+    ];
+    for (const body of prologs) {
+      fetchMock.mockImplementationOnce(
+        async () => new Response(body, { status: 200, headers: { "Content-Type": "text/plain" } }),
+      );
+      expect((await call(MAP_URL)).status).toBe(200);
+    }
+  });
+
+  it("refuses a page that only mentions <svg later, or opens with another tag", async () => {
+    for (const body of [
+      `<html><body><svg xmlns="http://www.w3.org/2000/svg"></svg></body></html>`,
+      `<!DOCTYPE html><svg>`,
+      `<?xml version="1.0"?><html><svg>`,
+      `<!-- never closed <svg>`,
+    ]) {
+      fetchMock.mockImplementationOnce(
+        async () => new Response(body, { status: 200, headers: { "Content-Type": "text/html" } }),
+      );
+      expect((await call(MAP_URL)).status).toBe(502);
+    }
+  });
+
+  it("refuses a body of nested comments in linear time (the old pattern took 1.6 s for 28 of them and four times that for every two more)", async () => {
+    // 4 KB of "<!---->" is about 580 comments: exponential time for the regex
+    const body = "<!---->".repeat(585) + "x";
+    fetchMock.mockImplementationOnce(
+      async () => new Response(body, { status: 200, headers: { "Content-Type": "text/html" } }),
+    );
+    const started = performance.now();
+    expect((await call(MAP_URL)).status).toBe(502);
+    expect(performance.now() - started).toBeLessThan(500);
+    // and the same comments in front of a real SVG are still an SVG
+    fetchMock.mockImplementationOnce(
+      async () => new Response("<!---->".repeat(500) + SVG, { status: 200, headers: { "Content-Type": "text/plain" } }),
+    );
+    expect((await call(MAP_URL)).status).toBe(200);
+  });
+
   it("refuses an oversized body", async () => {
     const big = `<svg>${"x".repeat(5 * 1024 * 1024)}</svg>`;
     fetchMock.mockImplementationOnce(

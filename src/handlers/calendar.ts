@@ -1,4 +1,5 @@
 import { Env } from "../types";
+import { budgetRes, spendD1Write } from "../budget";
 import { rateLimited, tooManyRes } from "../rate-limit";
 import { recordLoader, requireSession, type RecordSource } from "../sessions";
 import {
@@ -174,6 +175,9 @@ export async function handleCalendarToken(
   }
 
   if (await rateLimited(env, "write", loginParam)) return tooManyRes();
+  // A D1-only write (up to four rows): counted in the day's D1 budget, which
+  // the rate limit alone did not bound (see DAILY_D1_WRITES in src/budget.ts).
+  if (!(await spendD1Write(env, loginParam))) return budgetRes();
 
   // One transaction that gives the same result run once or twice: the
   // extension can send the same registration from two tabs at once, both
@@ -268,6 +272,9 @@ export async function handleCalendarUpdate(
   }
 
   if (await rateLimited(env, "write", loginParam)) return tooManyRes();
+  // Every upload rewrites the row, even a calendar that did not change: one
+  // unit of the day's D1 budget (see DAILY_D1_WRITES in src/budget.ts).
+  if (!(await spendD1Write(env, loginParam))) return budgetRes();
 
   // CALENDAR_SYNC_TOKEN is a synced setting: another browser that restored it
   // keeps uploading on every profile visit after "Stop sharing". Nobody could

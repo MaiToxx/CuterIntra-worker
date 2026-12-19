@@ -7,6 +7,7 @@ import {
   readBodyCapped,
   readJsonBody,
 } from "../utils";
+import { budgetRes, spendD1Write } from "../budget";
 import { rateLimited, tooManyRes } from "../rate-limit";
 import { recordLoader, requireSession, type RecordSource } from "../sessions";
 
@@ -129,8 +130,12 @@ async function fetchPdfMetadata(url: string): Promise<PdfMeta | null | typeof PD
     const buf = await readBodyCapped(res, PDF_MAX_BYTES);
     if (!buf || !PDF_MAGIC.every((byte, i) => buf[i] === byte)) return null;
     const text = new TextDecoder("iso-8859-1").decode(buf);
-    const creationMatch = text.match(/\/CreationDate\s*\(([^)]*)\)/);
-    const modifiedMatch = text.match(/\/ModDate\s*\(([^)]*)\)/);
+    // Bounded: a date is 16 to 23 characters, and an unbounded `\s*` / `[^)]*`
+    // made a 16 MB body of "/CreationDate(" repeated take quadratic time
+    // (273 KB: 1.6 s). The PDF comes from an Intra host, but a student may
+    // be able to put a file there.
+    const creationMatch = text.match(/\/CreationDate\s{0,8}\(([^)]{0,64})\)/);
+    const modifiedMatch = text.match(/\/ModDate\s{0,8}\(([^)]{0,64})\)/);
     return {
       createdAt: creationMatch ? parsePdfDate(creationMatch[1]) : null,
       modifiedAt: modifiedMatch ? parsePdfDate(modifiedMatch[1]) : null,
@@ -432,6 +437,9 @@ export async function handleSubjectsReport(
         results.push({ slug, status: "unknown", reason: "pdf_unavailable" });
         continue;
       }
+      // A D1-only write: counted in the day's budget (src/budget.ts), after
+      // the download so that a PDF that was not read spends nothing.
+      if (!(await spendD1Write(env, loginParam))) return budgetRes();
       const seeded = await insertSubject(
         env,
         slug,
@@ -473,19 +481,18 @@ export async function handleSubjectsReport(
       continue;
     }
 
-    // New link → fetch the new PDF metadata. A change is what every tracker
-    // user is told about ("Subject updated"), so one student's word is not
-    // enough for it: the change is recorded at once only when the worker
-    // downloaded a PDF at the new link. It used to be recorded whatever the
-    // download gave, so that the tracker keeps working when 42's CDN
-    // refuses the worker; that also let anyone flip a subject with a link
-    // that does not exist. When the download fails, the link now waits as
-    // this login's pending report and replaces the registry's once a second
-    // login has reported the same one: the tracker still works without the
-    // CDN, at the pace of two students opening the project.
-    const fetched = await fetchPdfMetadata(url);
-    const meta = fetched === PDF_TIMED_OUT ? null : fetched;
-    if (!meta && !(await reportedByAnother(env, slug, url, loginParam, now))) {
+    // New link. A change is what every tracker user is told about ("Subject
+    // updated"), so one student's word is not enough for it, whatever the
+    // worker can download: a readable PDF only proves that the link exists,
+    // not that it is this project's subject, and one student could flip a
+    // subject to another project's PDF at once (2026-12-19 audit; before it,
+    // a made-up link did the same, then only unreadable links waited). The
+    // link waits as this login's pending report, with nothing downloaded,
+    // and replaces the registry's once a second login has reported the
+    // same one: the tracker still works without the CDN, at the pace of two
+    // students opening the project.
+    if (!(await reportedByAnother(env, slug, url, loginParam, now))) {
+      if (!(await spendD1Write(env, loginParam))) return budgetRes();
       await savePendingReport(env, slug, loginParam, url, now);
       // The registry as it stands, which every build reads as "no change":
       // until the link is confirmed the reporter sees the previous date, like
@@ -493,6 +500,11 @@ export async function handleSubjectsReport(
       results.push({ ...knownEntry(slug, current), pending: true });
       continue;
     }
+    // Two logins agree: read the dates (null when 42's CDN refuses the
+    // worker, the change is recorded without them).
+    const fetched = await fetchPdfMetadata(url);
+    const meta = fetched === PDF_TIMED_OUT ? null : fetched;
+    if (!(await spendD1Write(env, loginParam))) return budgetRes();
     await applyChange(
       env,
       slug,

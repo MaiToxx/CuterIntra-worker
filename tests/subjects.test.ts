@@ -248,6 +248,44 @@ describe("handleSubjectsReport", () => {
     });
   }
 
+  it("reads the dates of a PDF stuffed with unclosed /CreationDate( in linear time", async () => {
+    // 273 KB of this took 1.6 s with the unbounded patterns, and four times
+    // that for every doubling: a 16 MB body would never end (2026-12-19 audit).
+    const hostile = "%PDF-1.4\n" + "/CreationDate(".repeat(20_000) + "/ModDate".repeat(20_000);
+    (globalThis as any).fetch = vi.fn(async () => new Response(hostile, { status: 200 }));
+    const started = performance.now();
+    const res = await handleSubjectsReport(
+      post("https://x/report", { items: [{ slug: "libft", url: URL_A }] }),
+      env,
+      "hash-a",
+      sessionData(),
+    );
+    expect(performance.now() - started).toBeLessThan(500);
+    // a PDF that does read as one, with no usable date: seeded with null dates
+    expect(((await res.json()) as { subjects: any[] }).subjects[0]).toMatchObject({
+      status: "first",
+      createdAt: null,
+      modifiedAt: null,
+    });
+  });
+
+  it("still reads a date written with spaces before the parenthesis, and ignores one over 64 characters", async () => {
+    (globalThis as any).fetch = vi.fn(
+      async () =>
+        new Response(`%PDF-1.5\n/CreationDate   (D:20260811161924Z) /ModDate (${"D:2026".padEnd(70, "0")})`, { status: 200 }),
+    );
+    const res = await handleSubjectsReport(
+      post("https://x/report", { items: [{ slug: "libft", url: URL_A }] }),
+      env,
+      "hash-a",
+      sessionData(),
+    );
+    expect(((await res.json()) as { subjects: any[] }).subjects[0]).toMatchObject({
+      createdAt: Date.UTC(2026, 7, 11, 16, 19, 24),
+      modifiedAt: null,
+    });
+  });
+
   it("ignores an offset no clock has rather than shifting the date by it", async () => {
     mockPdfFetch(["D:20260811141924+99'00'"]);
     const res = await handleSubjectsReport(
@@ -347,7 +385,7 @@ describe("handleSubjectsReport", () => {
     expect(subjectCount(d1)).toBe(0);
   });
 
-  describe("a new link the worker could not download", () => {
+  describe("a new link for a known slug", () => {
     const SEEDED: SubjectRecord = {
       url: URL_A,
       subjectId: "900001",
@@ -400,6 +438,27 @@ describe("handleSubjectsReport", () => {
         expect(reportRows(d1)).toEqual([{ slug: "minishell", login: "hash-a", kind: "pending", url: URL_B }]);
       });
     }
+
+    it("does not let one login flip a subject to another PDF the worker can read, and downloads nothing", async () => {
+      // The 2026-12-19 audit: any readable PDF on the subject hosts (another
+      // project's) used to be recorded at once, and every tracker user was
+      // told "Subject updated". A readable file proves the link exists, not
+      // that it is this project's subject.
+      const calls = mockPdfFetch(["D:20260901100900+02'00'"]);
+      expect(await reportB("hash-a")).toEqual(KNOWN_PENDING);
+      expect(await reportB("hash-a")).toEqual(KNOWN_PENDING);
+      expect(calls).toHaveLength(0);
+      expect(subjectRow(d1, "minishell")).toEqual(SEEDED);
+    });
+
+    it("downloads the new link only once a second login reports it, and records its dates", async () => {
+      const calls = mockPdfFetch(["D:20260901100900+02'00'"]);
+      await reportB("hash-a");
+      expect(calls).toHaveLength(0);
+      expect(await reportB("hash-b")).toMatchObject({ status: "changed", modifiedAt: NEW_DATE });
+      expect(calls).toHaveLength(1);
+      expect(subjectRow(d1, "minishell")).toMatchObject({ url: URL_B, modifiedAt: NEW_DATE });
+    });
 
     it("keeps a timed-out download pending too", async () => {
       FETCH_DEADLINES.subjectPdfMs = 20;
@@ -466,22 +525,26 @@ describe("handleSubjectsReport", () => {
       expect(reportRows(d1)).toEqual([{ slug: "minishell", login: "hash-b", kind: "pending", url: URL_B }]);
     });
 
-    it("a downloaded change drops the slug's pending links: a stale one cannot confirm a way back", async () => {
+    it("a confirmed change drops the slug's pending links: a stale one cannot confirm a way back", async () => {
       (globalThis as any).fetch = vi.fn(async () => new Response(null, { status: 404 }));
       await reportB("hash-a");
-      // the subject really changes, to a third link the worker reads
+      // the subject really changes, to a third link two logins report and the worker reads
+      const reportC = async (login: string) => {
+        const res = await handleSubjectsReport(
+          post("https://x/report", { items: [{ slug: "minishell", url: URL_C }] }),
+          env,
+          login,
+          sessionData(),
+        );
+        return ((await res.json()) as { subjects: any[] }).subjects[0];
+      };
+      expect(await reportC("hash-c")).toMatchObject({ status: "known", pending: true });
       mockPdfFetch(["D:20260901100900+02'00'"]);
-      const real = await handleSubjectsReport(
-        post("https://x/report", { items: [{ slug: "minishell", url: URL_C }] }),
-        env,
-        "hash-c",
-        sessionData(),
-      );
-      expect(((await real.json()) as { subjects: any[] }).subjects[0]).toMatchObject({
-        status: "changed",
-        modifiedAt: NEW_DATE,
-      });
-      expect(reportRows(d1)).toEqual([{ slug: "minishell", login: "hash-c", kind: "change", url: URL_C }]);
+      expect(await reportC("hash-d")).toMatchObject({ status: "changed", modifiedAt: NEW_DATE });
+      expect(reportRows(d1)).toEqual([
+        { slug: "minishell", login: "hash-c", kind: "change", url: URL_C },
+        { slug: "minishell", login: "hash-d", kind: "change", url: URL_C },
+      ]);
       // one login alone reporting the old made-up link is the first again
       (globalThis as any).fetch = vi.fn(async () => new Response(null, { status: 404 }));
       expect(await reportB("hash-b")).toMatchObject({ status: "known", subjectId: "900003", pending: true });
@@ -491,7 +554,7 @@ describe("handleSubjectsReport", () => {
 
   it("writes down who seeded a slug and who changed it", async () => {
     mockPdfFetch(["D:20260811161924+02'00'", "D:20260901100900+02'00'"]);
-    for (const [login, url] of [["hash-a", URL_A], ["hash-b", URL_B]] as const) {
+    for (const [login, url] of [["hash-a", URL_A], ["hash-b", URL_B], ["hash-c", URL_B]] as const) {
       await handleSubjectsReport(
         post("https://x/report", { items: [{ slug: "minishell", url }] }),
         env,
@@ -502,11 +565,16 @@ describe("handleSubjectsReport", () => {
     expect(reportRows(d1)).toEqual([
       { slug: "minishell", login: "hash-a", kind: "seed", url: URL_A },
       { slug: "minishell", login: "hash-b", kind: "change", url: URL_B },
+      { slug: "minishell", login: "hash-c", kind: "change", url: URL_B },
     ]);
   });
 
   it("answers both of two reports of one change sent at once, and records it once", async () => {
     putSubject(d1, "minishell", { url: URL_A, subjectId: "900001", createdAt: SEED_DATE, modifiedAt: SEED_DATE, lastChangedAt: null });
+    // a third login already reported the link: the two below reach the quorum together
+    d1.raw
+      .prepare("INSERT INTO subject_reports (slug, login_hash, kind, url, reported_at) VALUES ('minishell', 'hash-c', 'pending', ?, ?)")
+      .run(URL_B, Date.now());
     let release!: () => void;
     const bothFetching = new Promise<void>((resolve) => (release = resolve));
     let fetches = 0;
@@ -628,10 +696,20 @@ describe("handleSubjectsReport", () => {
       sessionData(),
     );
 
-    const res = await handleSubjectsReport(
+    // one login's word is not enough: the first report waits, and downloads nothing
+    const first = await handleSubjectsReport(
       post("https://x/report", { items: [{ slug: "minishell", url: URL_B }] }),
       env,
       "hash-b",
+      sessionData(),
+    );
+    expect(((await first.json()) as { subjects: any[] }).subjects[0]).toMatchObject({ status: "known", pending: true });
+    expect(calls).toHaveLength(1);
+
+    const res = await handleSubjectsReport(
+      post("https://x/report", { items: [{ slug: "minishell", url: URL_B }] }),
+      env,
+      "hash-c",
       sessionData(),
     );
     const body = (await res.json()) as { subjects: any[] };

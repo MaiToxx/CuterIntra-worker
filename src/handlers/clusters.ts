@@ -30,10 +30,31 @@ export function isAllowedClusterSvgUrl(u: URL): boolean {
  */
 function looksLikeSvg(contentType: string | null, text: string): boolean {
   if (/svg/i.test(contentType ?? "")) return true;
-  const head = text.slice(0, 4096).replace(/^﻿/, "");
-  return /^\s*(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*(?:<!DOCTYPE\s+svg[^>]*>\s*)?<svg[\s>]/i.test(
-    head,
-  );
+  // By hand, one pass over the first 4 KB: the pattern this replaces nested
+  // lazy comment matches, and a body of "<!---->" repeated took time that
+  // quadrupled with every two comments (28 of them: 1.6 s) on a route anyone
+  // can call. Each step below moves forward, so the cost is the length.
+  const head = text.slice(0, 4096);
+  let i = head.charCodeAt(0) === 0xfeff ? 1 : 0;
+  for (;;) {
+    while (i < head.length && /\s/.test(head[i])) i++;
+    const rest = head.slice(i, i + 9).toLowerCase();
+    if (rest.startsWith("<?xml")) {
+      const end = head.indexOf("?>", i);
+      if (end < 0) return false;
+      i = end + 2;
+    } else if (rest.startsWith("<!--")) {
+      const end = head.indexOf("-->", i + 4);
+      if (end < 0) return false;
+      i = end + 3;
+    } else if (rest.startsWith("<!doctype")) {
+      const end = head.indexOf(">", i);
+      if (end < 0 || !/^<!doctype\s+svg/i.test(head.slice(i, end))) return false;
+      i = end + 1;
+    } else {
+      return /^<svg[\s>]/i.test(head.slice(i, i + 5));
+    }
+  }
 }
 
 export async function handleClusterSvg(

@@ -278,3 +278,61 @@ describe("stripImageMetadata", () => {
     expect(stripImageMetadata(readFixture("gps.png"), "image/svg+xml")).toBeNull();
   });
 });
+
+describe("a hostile file cannot make the parser build millions of pieces", () => {
+  // The 2026-12-19 audit: 1,000,000 restart markers (FF D0) outside a scan
+  // each became a two-byte array, +254 MB of heap for a 2 MB upload, past a
+  // Worker's 128 MB.
+  const heap = () => (globalThis as any).process.memoryUsage().heapUsed as number;
+  const SOS_EOI = [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x11, 0x22, 0xff, 0xd9];
+
+  it("drops restart markers found outside a scan: they carry no data there", () => {
+    const flood = 1_000_000;
+    const src = new Uint8Array(2 + flood * 2 + SOS_EOI.length);
+    src.set([0xff, 0xd8]);
+    for (let i = 0; i < flood; i++) src.set([0xff, 0xd0 + (i & 7)], 2 + i * 2);
+    src.set(SOS_EOI, 2 + flood * 2);
+    const before = heap();
+    const started = performance.now();
+    const out = stripImageMetadata(src, "image/jpeg");
+    const ms = performance.now() - started;
+    expect(out).not.toBeNull();
+    // SOI, the scan and EOI: nothing of the flood
+    expect(out!.length).toBe(2 + SOS_EOI.length);
+    expect(heap() - before).toBeLessThan(64 * 1024 * 1024);
+    expect(ms).toBeLessThan(2000);
+  });
+
+  it("keeps restart markers inside the scan, where they belong", () => {
+    const scan = [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x11, 0xff, 0xd0, 0x22, 0xff, 0xd9];
+    const out = stripImageMetadata(new Uint8Array([0xff, 0xd8, ...scan]), "image/jpeg");
+    expect([...out!]).toEqual([0xff, 0xd8, ...scan]);
+  });
+
+  it("refuses a JPEG that alternates kept and dropped segments two million bytes long", () => {
+    const pair = [0xff, 0xe0, 0x00, 0x02, 0xff, 0xfe, 0x00, 0x02]; // APP0 kept, COM dropped
+    const src = new Uint8Array(2 + 250_000 * pair.length + SOS_EOI.length);
+    src.set([0xff, 0xd8]);
+    for (let i = 0; i < 250_000; i++) src.set(pair, 2 + i * pair.length);
+    src.set(SOS_EOI, src.length - SOS_EOI.length);
+    const before = heap();
+    expect(stripImageMetadata(src, "image/jpeg")).toBeNull();
+    expect(heap() - before).toBeLessThan(64 * 1024 * 1024);
+  });
+
+  it("copies a GIF of 700,000 kept blocks in a few pieces", () => {
+    const blocks = 700_000;
+    const head = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0, 0];
+    const image = [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0x02, 0x02, 0x44, 0x01, 0x00];
+    const src = new Uint8Array(head.length + blocks * 3 + image.length + 1);
+    src.set(head);
+    for (let i = 0; i < blocks; i++) src.set([0x21, 0xf9, 0x00], head.length + i * 3); // graphic control, empty
+    src.set(image, head.length + blocks * 3);
+    src[src.length - 1] = 0x3b;
+    const before = heap();
+    const out = stripImageMetadata(src, "image/gif");
+    expect(out).not.toBeNull();
+    expect(out!.length).toBe(src.length);
+    expect(heap() - before).toBeLessThan(64 * 1024 * 1024);
+  });
+});

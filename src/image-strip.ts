@@ -81,6 +81,50 @@ function concat(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
+/**
+ * The pieces of the cleaned file. Pieces that follow each other in the
+ * source are joined into one view, and a file that keeps more than
+ * MAX_PARTS separate ones is refused: every kept segment used to be its own
+ * array, so 2 MB of tiny segments (or of restart markers) made about a
+ * million of them, +254 MB of heap for an upload a Worker (128 MB) cannot
+ * hold (2026-12-19 audit). A real image alternates kept and dropped
+ * metadata a few dozen times.
+ */
+const MAX_PARTS = 50_000;
+
+interface Parts {
+  add(piece: Uint8Array): void;
+  /** The pieces joined, or null when there were too many of them. */
+  result(): Uint8Array | null;
+}
+
+function makeParts(): Parts {
+  const items: Uint8Array[] = [];
+  let open: { buffer: ArrayBufferLike; start: number; end: number } | null = null;
+  let tooMany = false;
+  const flush = () => {
+    if (!open) return;
+    if (items.length >= MAX_PARTS) tooMany = true;
+    else items.push(new Uint8Array(open.buffer, open.start, open.end - open.start));
+    open = null;
+  };
+  return {
+    add(piece) {
+      if (tooMany) return;
+      if (open && piece.buffer === open.buffer && piece.byteOffset === open.end) {
+        open.end += piece.byteLength;
+        return;
+      }
+      flush();
+      open = { buffer: piece.buffer, start: piece.byteOffset, end: piece.byteOffset + piece.byteLength };
+    },
+    result() {
+      flush();
+      return tooMany ? null : concat(items);
+    },
+  };
+}
+
 function ascii(b: Uint8Array, start: number, length: number): string {
   let s = "";
   for (let i = start; i < start + length && i < b.length; i++) s += String.fromCharCode(b[i]);
@@ -148,7 +192,8 @@ export function orientationSegment(orientation: number): Uint8Array {
 
 function stripJpeg(b: Uint8Array): Uint8Array | null {
   if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return null;
-  const out: Uint8Array[] = [b.subarray(0, 2)];
+  const out = makeParts();
+  out.add(b.subarray(0, 2));
   let p = 2;
   let scanned = false;
   let orientationKept = false;
@@ -163,14 +208,14 @@ function stripJpeg(b: Uint8Array): Uint8Array | null {
     const marker = b[p++];
     if (marker === 0x00) continue; // stuffed zero outside a scan: stray data
     if (marker === 0xd9) {
-      out.push(JPEG_EOI); // anything after the first image's EOI goes
-      return concat(out);
+      out.add(JPEG_EOI); // anything after the first image's EOI goes
+      return out.result();
     }
     if (marker === 0xd8) return null; // a second SOI before EOI
-    if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
-      out.push(new Uint8Array([0xff, marker])); // RSTn, TEM: no length
-      continue;
-    }
+    // RSTn and TEM have no length and no meaning outside a scan, whose own
+    // restart markers stay with its data below: dropped, so that a flood of
+    // them is not a million pieces to copy.
+    if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) continue;
     const length = p + 2 <= b.length ? (b[p] << 8) | b[p + 1] : 0;
     if (length < 2 || p + length > b.length) {
       // cut short inside a segment: like a missing EOI once image data was read
@@ -184,7 +229,7 @@ function stripJpeg(b: Uint8Array): Uint8Array | null {
     if (marker === 0xda) {
       // SOS header, then entropy-coded data up to the next real marker
       // (0xFF00 is a stuffed byte, 0xFFD0-D7 a restart, 0xFFFF fill).
-      out.push(segment);
+      out.add(segment);
       const start = p;
       for (;;) {
         const next = b.indexOf(0xff, p);
@@ -200,17 +245,17 @@ function stripJpeg(b: Uint8Array): Uint8Array | null {
         p = next;
         break;
       }
-      out.push(b.subarray(start, p));
+      out.add(b.subarray(start, p));
       scanned = true;
       continue;
     }
 
     if (keepJpegSegment(marker, data)) {
-      out.push(segment);
+      out.add(segment);
     } else if (marker === 0xe1 && !orientationKept) {
       const orientation = exifOrientation(data);
       if (orientation !== 1) {
-        out.push(orientationSegment(orientation));
+        out.add(orientationSegment(orientation));
         orientationKept = true;
       }
     }
@@ -218,8 +263,8 @@ function stripJpeg(b: Uint8Array): Uint8Array | null {
   // No EOI: a truncated file the browser still draws in part. Keep what was
   // read when there was image data at all.
   if (!scanned) return null;
-  out.push(JPEG_EOI);
-  return concat(out);
+  out.add(JPEG_EOI);
+  return out.result();
 }
 
 // ---------------------------------------------------------------------------
@@ -232,7 +277,8 @@ const PNG_IEND = new Uint8Array([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
 
 function stripPng(b: Uint8Array): Uint8Array | null {
   if (b.length < 8 || PNG_SIGNATURE.some((v, i) => b[i] !== v)) return null;
-  const out: Uint8Array[] = [b.subarray(0, 8)];
+  const out = makeParts();
+  out.add(b.subarray(0, 8));
   let p = 8;
   let sawData = false;
   while (p < b.length) {
@@ -243,16 +289,16 @@ function stripPng(b: Uint8Array): Uint8Array | null {
     if (end > b.length) break; // cut short: handled below
     const type = ascii(b, p + 4, 4);
     if (p === 8 && type !== "IHDR") return null;
-    if (!PNG_DROP.has(type)) out.push(b.subarray(p, end));
+    if (!PNG_DROP.has(type)) out.add(b.subarray(p, end));
     if (type === "IDAT") sawData = true;
     p = end;
-    if (type === "IEND") return concat(out);
+    if (type === "IEND") return out.result();
   }
   // No IEND (truncated, or a chunk running past the end): the image data
   // already read is what a browser would draw.
   if (!sawData) return null;
-  out.push(PNG_IEND);
-  return concat(out);
+  out.add(PNG_IEND);
+  return out.result();
 }
 
 // ---------------------------------------------------------------------------
@@ -266,7 +312,8 @@ function stripWebp(b: Uint8Array): Uint8Array | null {
   if (b.length < 20 || ascii(b, 0, 4) !== "RIFF" || ascii(b, 8, 4) !== "WEBP") return null;
   const declared = (b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24)) >>> 0;
   const riffEnd = Math.min(8 + declared, b.length);
-  const out: Uint8Array[] = [];
+  const out = makeParts();
+  let kept = 0;
   let p = 12;
   while (p + 8 <= riffEnd) {
     const fourcc = ascii(b, p, 4);
@@ -282,16 +329,18 @@ function stripWebp(b: Uint8Array): Uint8Array | null {
     if (fourcc === "VP8X" && size >= 1) {
       const chunk = b.slice(p, end);
       chunk[8] &= ~(VP8X_EXIF | VP8X_XMP);
-      out.push(chunk);
+      out.add(chunk);
     } else {
-      out.push(b.subarray(p, end));
+      out.add(b.subarray(p, end));
     }
+    kept++;
     // an odd-sized last chunk written without its pad byte gets one
-    if (end < padded) out.push(new Uint8Array(1));
+    if (end < padded) out.add(new Uint8Array(1));
     p = padded;
   }
-  if (out.length === 0) return null;
-  const body = concat(out);
+  if (kept === 0) return null;
+  const body = out.result();
+  if (!body) return null;
   const header = new Uint8Array(12);
   header.set([0x52, 0x49, 0x46, 0x46], 0); // "RIFF"
   const riffSize = body.byteLength + 4;
@@ -325,13 +374,14 @@ function stripGif(b: Uint8Array): Uint8Array | null {
   let p = 13;
   if (b[10] & 0x80) p += 3 * (1 << ((b[10] & 0x07) + 1)); // global colour table
   if (p > b.length) return null;
-  const out: Uint8Array[] = [b.subarray(0, p)];
+  const out = makeParts();
+  out.add(b.subarray(0, p));
   let sawImage = false;
   while (p < b.length) {
     const introducer = b[p];
     if (introducer === 0x3b) {
-      out.push(GIF_TRAILER); // anything after the trailer goes
-      return concat(out);
+      out.add(GIF_TRAILER); // anything after the trailer goes
+      return out.result();
     }
     if (introducer === 0x21) {
       if (p + 2 > b.length) return null;
@@ -342,7 +392,7 @@ function stripGif(b: Uint8Array): Uint8Array | null {
       if (label === 0xff) {
         keep = b[p + 2] === 11 && GIF_KEPT_APPLICATIONS.has(ascii(b, p + 3, 11));
       }
-      if (keep) out.push(b.subarray(p, end));
+      if (keep) out.add(b.subarray(p, end));
       p = end;
       continue;
     }
@@ -354,7 +404,7 @@ function stripGif(b: Uint8Array): Uint8Array | null {
       if (q > b.length) return null;
       const end = skipSubBlocks(b, q);
       if (end < 0) return null;
-      out.push(b.subarray(p, end));
+      out.add(b.subarray(p, end));
       sawImage = true;
       p = end;
       continue;
@@ -363,6 +413,6 @@ function stripGif(b: Uint8Array): Uint8Array | null {
     break;
   }
   if (!sawImage) return null;
-  out.push(GIF_TRAILER);
-  return concat(out);
+  out.add(GIF_TRAILER);
+  return out.result();
 }

@@ -546,7 +546,7 @@ export async function handlePrivateSettings(
     const url = new URL(request.url);
     if (url.searchParams.get("all") === "true") {
       if (await rateLimited(env, "write", loginParam)) return tooManyRes();
-      // The four KV deletes below are counted before anything is removed: a
+      // The five KV deletes below are counted before anything is removed: a
       // wipe refused here has changed nothing, and the answer says when to
       // run it again. Past the image deletes' caps on purpose (see
       // DAILY_KV_DELETES_PER_LOGIN_WIPE in src/budget.ts).
@@ -580,6 +580,15 @@ export async function handlePrivateSettings(
       await deleteUserImages(env, loginParam);
       await env.BETTER_INTRA_KV.delete(loginParam);
       await deleteAllSessions(env, loginParam);
+      // Once more, now that no session is left: a push that had passed its
+      // session check before the wipe may have written its public row and its
+      // record after the deletes above, and the student would be told "All
+      // cloud data deleted" with the look and the settings back (2026-12-19
+      // audit). Nothing can authenticate after this point. The sessions stay
+      // last for the retry above; this pass failing leaves a student who
+      // signs in again to wipe once more, and is answered as the failure it is.
+      await deletePublicRowStatement(env, loginParam).run();
+      await env.BETTER_INTRA_KV.delete(loginParam);
       return textRes("All cloud data deleted");
     }
     // Signing out is not rate limited: it shared the 10-a-minute write bucket,

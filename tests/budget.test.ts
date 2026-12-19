@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import worker from "../src/index";
 import {
   BUDGET_ALL,
+  DAILY_D1_WRITES,
+  DAILY_D1_WRITES_PER_LOGIN,
   DAILY_KV_DELETES,
   DAILY_KV_DELETES_PER_LOGIN,
   DAILY_KV_DELETES_PER_LOGIN_WIPE,
@@ -11,6 +13,7 @@ import {
   DAILY_KV_WRITES_SIGN_IN,
   WIPE_KV_DELETES,
   budgetRes,
+  spendD1Write,
   spendKvDeletes,
   spendKvWrite,
   utcDay,
@@ -361,5 +364,134 @@ describe("the daily budget on the routes", () => {
     expect(kv.data.has(LOGIN)).toBe(false);
     // the day's count stays: a wipe must not reset the cap
     expect(budgetCount(d1, LOGIN)).toBe(DAILY_KV_WRITES_PER_LOGIN);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// D1-only writes (the 2026-12-19 audit): 100,000 rows written a day, shared
+// ---------------------------------------------------------------------------
+
+describe("spendD1Write", () => {
+  it("counts under its own keys, apart from the KV writes and deletes", async () => {
+    const { env, d1 } = makeEnv();
+    expect(await spendD1Write(env, LOGIN)).toBe(true);
+    expect(await spendD1Write(env, LOGIN)).toBe(true);
+    expect(await spendD1Write(env, OTHER)).toBe(true);
+    expect(budgetCount(d1, `${LOGIN}:d1`)).toBe(2);
+    expect(budgetCount(d1, `${OTHER}:d1`)).toBe(1);
+    expect(budgetCount(d1, `${BUDGET_ALL}:d1`)).toBe(3);
+    expect(budgetCount(d1, LOGIN)).toBe(0);
+    expect(budgetCount(d1, BUDGET_ALL)).toBe(0);
+  });
+
+  it("refuses a login at its cap without writing, and leaves the others alone", async () => {
+    const { env, d1 } = makeEnv();
+    setCount(d1, `${LOGIN}:d1`, DAILY_D1_WRITES_PER_LOGIN);
+    const before = allRows(d1);
+    expect(await spendD1Write(env, LOGIN)).toBe(false);
+    expect(allRows(d1)).toEqual(before);
+    expect(await spendD1Write(env, OTHER)).toBe(true);
+  });
+
+  it("refuses everyone once the namespace is at its cap", async () => {
+    const { env, d1 } = makeEnv();
+    setCount(d1, `${BUDGET_ALL}:d1`, DAILY_D1_WRITES);
+    expect(await spendD1Write(env, OTHER)).toBe(false);
+    expect(budgetCount(d1, `${OTHER}:d1`)).toBe(0);
+  });
+
+  it("keeps the whole day's rows far under D1's 100,000 even for the heaviest writes", () => {
+    // the write (4 rows with index entries at most) + the login's and the namespace's budget row
+    expect(DAILY_D1_WRITES * (4 + 2)).toBeLessThan(100_000);
+  });
+
+  it("allows the write, and says so, when D1 fails", async () => {
+    const { env, d1 } = makeEnv();
+    d1.raw.exec("DROP TABLE kv_write_budget");
+    expect(await spendD1Write(env, LOGIN)).toBe(true);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("count failed, D1 write allowed"));
+  });
+});
+
+describe("the D1 write budget on the routes", () => {
+  const ICS = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:budget test\r\nEND:VCALENDAR";
+  const TOKEN_A = "11111111-1111-4111-8111-111111111111";
+  const json = { "Content-Type": "application/json" };
+
+  it("counts a calendar upload and refuses it at the login's cap, storing nothing", async () => {
+    const { env, d1 } = seeded();
+    const upload = () =>
+      api(env, "/api/v1/private/calendar/update", { method: "POST", headers: json, body: JSON.stringify({ ics: ICS }) });
+    expect((await upload()).status).toBe(200);
+    expect(budgetCount(d1, `${LOGIN}:d1`)).toBe(1);
+    d1.raw.exec("DELETE FROM calendar_ics");
+    setCount(d1, `${LOGIN}:d1`, DAILY_D1_WRITES_PER_LOGIN);
+    const res = await upload();
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toBe("daily_write_budget");
+    expect(d1.rows("SELECT login_hash FROM calendar_ics")).toEqual([]);
+  });
+
+  it("counts a calendar link registration and refuses it at the namespace's cap, storing nothing", async () => {
+    const { env, d1 } = seeded();
+    const register = (token: string) =>
+      api(env, "/api/v1/private/calendar/token", { method: "POST", headers: json, body: JSON.stringify({ token }) });
+    expect((await register(TOKEN_A)).status).toBe(200);
+    expect(budgetCount(d1, `${LOGIN}:d1`)).toBe(1);
+    setCount(d1, `${BUDGET_ALL}:d1`, DAILY_D1_WRITES);
+    const res = await register("22222222-2222-4222-8222-222222222222");
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toBe("daily_write_budget");
+    expect(d1.rows("SELECT token FROM calendar_tokens WHERE revoked_at IS NULL")).toEqual([{ token: TOKEN_A }]);
+  });
+
+  it("does not charge a registration that is only answered again (the same link sent twice)", async () => {
+    const { env, d1 } = seeded();
+    const register = () =>
+      api(env, "/api/v1/private/calendar/token", { method: "POST", headers: json, body: JSON.stringify({ token: TOKEN_A }) });
+    await register();
+    await register();
+    expect(budgetCount(d1, `${LOGIN}:d1`)).toBe(1);
+  });
+
+  it("refuses a subject report that would write, at the cap: no row, no download is kept", async () => {
+    const { env, d1 } = seeded();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("%PDF-1.5\n/ModDate (D:20260811161924Z)", { status: 200 })),
+    );
+    setCount(d1, `${LOGIN}:d1`, DAILY_D1_WRITES_PER_LOGIN);
+    const res = await api(env, "/api/v1/private/subjects/report", {
+      method: "POST",
+      headers: json,
+      body: JSON.stringify({ items: [{ slug: "libft", url: "https://cdn.intra.42.fr/pdf/pdf/1/en.subject.pdf" }] }),
+    });
+    vi.unstubAllGlobals();
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toBe("daily_write_budget");
+    expect(d1.rows("SELECT slug FROM subjects")).toEqual([]);
+    expect(d1.rows("SELECT slug FROM subject_reports")).toEqual([]);
+  });
+
+  it("charges a seed and a pending report one unit each, and a known link nothing", async () => {
+    const { env, d1 } = seeded();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("%PDF-1.5\n/ModDate (D:20260811161924Z)", { status: 200 })),
+    );
+    const report = (id: number) =>
+      api(env, "/api/v1/private/subjects/report", {
+        method: "POST",
+        headers: json,
+        body: JSON.stringify({ items: [{ slug: "libft", url: `https://cdn.intra.42.fr/pdf/pdf/${id}/en.subject.pdf` }] }),
+      });
+    expect((await report(1)).status).toBe(200); // seed
+    expect(budgetCount(d1, `${LOGIN}:d1`)).toBe(1);
+    expect((await report(2)).status).toBe(200); // pending: one login's word
+    expect(budgetCount(d1, `${LOGIN}:d1`)).toBe(2);
+    // the same known link again writes nothing and costs nothing
+    expect((await report(1)).status).toBe(200);
+    expect(budgetCount(d1, `${LOGIN}:d1`)).toBe(2);
+    vi.unstubAllGlobals();
   });
 });
